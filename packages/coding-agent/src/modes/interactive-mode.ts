@@ -143,8 +143,9 @@ import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
+import type { SessionContext } from "../session/session-context";
+import { isTodoStateEntryMetadata } from "../tools/todo";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
-import { type SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
@@ -729,11 +730,11 @@ function readPersistedToolNames(value: unknown): string[] | undefined {
 }
 
 export function shouldEnterPlanModeOnStartup(
-	sessionManager: Pick<SessionManager, "buildSessionContext" | "getEntries">,
+	sessionManager: Pick<SessionManager, "buildSessionContext" | "hasEntryType">,
 	sessionSettings: Settings,
 ): boolean {
 	const hasConversationContext = sessionManager.buildSessionContext().messages.length > 0;
-	const hasExplicitMode = sessionManager.getEntries().some(entry => entry.type === "mode_change");
+	const hasExplicitMode = sessionManager.hasEntryType("mode_change");
 	return (
 		!hasConversationContext &&
 		!hasExplicitMode &&
@@ -3816,6 +3817,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.composer.setAutocompleteMaxVisible(cfgAutocompleteMaxVisible.get(this.settings));
 		if (any("composer.shape")) this.syncComposerShape();
 		if (any("spelling.autocomplete")) this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
+		if (any("spelling.typoDetection", "spelling.autocomplete", "spelling.autocorrect"))
+			this.#extensionUiController.updateHookEditorSpelling();
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
 		if (any("display.subagentLivePreview")) this.#renderSubagentList();
@@ -4356,7 +4359,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#syncTodoHudState(owner: AgentViewSession): void {
 		this.#cancelTodoAutoClearTimer();
 		const phases = this.todoPhases;
-		const persisted = getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
+		const persisted = getTodoHudVisibility(owner.sessionManager.getBranchMatching(isTodoStateEntryMetadata), phases);
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted || phases.length === 0) return;
 		const tasks = phases.flatMap(phase => phase.tasks);
@@ -4368,7 +4371,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#todoAutoClearTimer = undefined;
 			await owner.settleInFlightMessagePersistence();
 			if (!isCurrent()) return;
-			const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "dismissed");
+			const data = createTodoHudStateData(
+				owner.sessionManager.getBranchMatching(isTodoStateEntryMetadata),
+				this.todoPhases,
+				"dismissed",
+			);
 			if (!data) return;
 			owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
 			await owner.sessionManager.flush();
@@ -8188,7 +8195,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#cancelTodoAutoClearTimer();
 			this.#todoHudHidden = false;
 			const appendReveal = (): boolean => {
-				const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "revealed");
+				const data = createTodoHudStateData(
+					owner.sessionManager.getBranchMatching(isTodoStateEntryMetadata),
+					this.todoPhases,
+					"revealed",
+				);
 				if (data) owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
 				return data !== undefined;
 			};
