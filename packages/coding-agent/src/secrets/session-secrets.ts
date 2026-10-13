@@ -43,7 +43,7 @@ export class SessionSecrets {
 	}
 
 	/** Build a new transcript's registry using only its authorized references and explicit parent grants. */
-	async load(branch: readonly SessionEntry[], inherited: readonly NamedSecretEntry[] = []): Promise<void> {
+	async load(branch: Iterable<SessionEntry>, inherited: readonly NamedSecretEntry[] = []): Promise<void> {
 		await this.#serialize(async () => {
 			const named = new Map(inherited.map(entry => [entry.id, entry]));
 			if (!this.enabled) {

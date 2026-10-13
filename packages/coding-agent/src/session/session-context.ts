@@ -168,13 +168,10 @@ export function getRestorableSessionModels(
 	return [roleModel, defaultModel];
 }
 
-export function getLatestCompactionEntry(entries: readonly SessionEntry[]): CompactionEntry | null {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		if (entries[i].type === "compaction") {
-			return entries[i] as CompactionEntry;
-		}
-	}
-	return null;
+export function getLatestCompactionEntry(entries: Iterable<SessionEntry>): CompactionEntry | null {
+	let latest: CompactionEntry | null = null;
+	for (const entry of entries) if (entry.type === "compaction") latest = entry;
+	return latest;
 }
 
 export interface BuildSessionContextOptions {
@@ -223,6 +220,12 @@ export const RETAINED_PROMPT_BUDGET_KEY = "snapcompactRetainedPromptBudget";
 function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undefined): number | undefined {
 	const budget = preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
 	return typeof budget === "number" && Number.isFinite(budget) ? Math.max(0, budget) : undefined;
+}
+
+function retainedPromptBudget(compaction: CompactionEntry, options?: BuildSessionContextOptions): number {
+	const saved = savedRetainedPromptBudget(compaction.preserveData);
+	const configured = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+	return saved === undefined ? configured : Math.min(saved, configured);
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -278,14 +281,7 @@ function retainedUserTextBlock(
 	let remaining = maxTokens;
 	let truncated = false;
 	for (let i = end - 1; i >= start; i--) {
-		const entry = path[i];
-		const message =
-			entry.type === "message"
-				? entry.message
-				: entry.type === "custom_message"
-					? customMessageEntryMessage(entry)
-					: undefined;
-		const text = message ? userWrittenText(message)?.trim() : undefined;
+		const text = retainedPromptText(path[i]);
 		if (!text) continue;
 		if (remaining <= 0) {
 			truncated = true;
@@ -329,6 +325,16 @@ export function pendingRetainedPromptsBlock(
 	return retainedUserTextBlock(path, start, Math.max(start, end), maxTokens);
 }
 
+function retainedPromptText(entry: SessionEntry): string | undefined {
+	const message =
+		entry.type === "message"
+			? entry.message
+			: entry.type === "custom_message"
+				? customMessageEntryMessage(entry)
+				: undefined;
+	return message ? userWrittenText(message)?.trim() : undefined;
+}
+
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
 function userWrittenText(message: AgentMessage): string | undefined {
 	if (!isUserWrittenPrompt(message)) return undefined;
@@ -358,6 +364,152 @@ export type TranscriptEntry = SessionMessageEntry | CustomMessageEntry;
 
 export function isTranscriptEntry(entry: SessionEntry): entry is TranscriptEntry {
 	return entry.type === "message" || entry.type === "custom_message";
+}
+
+/** Payload-free facts needed to select the model/display dependency closure. */
+export interface SessionContextEntryMetadata {
+	id: string;
+	parentId: string | null;
+	type: SessionEntry["type"];
+	messageRole?: string;
+	toolName?: string;
+	userRequest?: boolean;
+	customType?: string;
+	assistantProvider?: string;
+	assistantTimestamp?: number;
+	activeLeafId?: string | null;
+}
+
+export function sessionContextEntryMetadata(entry: SessionEntry): SessionContextEntryMetadata {
+	return {
+		id: entry.id,
+		parentId: entry.parentId,
+		type: entry.type,
+		messageRole: entry.type === "message" ? entry.message.role : undefined,
+		toolName: entry.type === "message" && entry.message.role === "toolResult" ? entry.message.toolName : undefined,
+		userRequest: isRolloverRequestEntry(entry),
+		customType: entry.type === "custom" ? entry.customType : undefined,
+		assistantProvider:
+			entry.type === "message" && entry.message.role === "assistant" ? entry.message.provider : undefined,
+		assistantTimestamp:
+			entry.type === "message" && entry.message.role === "assistant" ? entry.message.timestamp : undefined,
+		activeLeafId: entry.type === "model_usage" ? entry.activeLeafId : undefined,
+	};
+}
+
+/** Select leaf-to-root payloads before reading them; replay uses the canonical builder below. */
+export function selectSessionContextEntriesFromLeafPath(
+	path: readonly SessionContextEntryMetadata[],
+	read: (id: string) => SessionEntry,
+	options?: BuildSessionContextOptions,
+): SessionEntry[] {
+	if (options?.transcript && !options.collapseCompactedHistory) return path.map(entry => read(entry.id));
+	// Mirror buildSessionContextFromLeafPath: with a model, the boundary is the
+	// newest compaction that model can replay (transcript paths ignore it).
+	const readModel = options?.transcript ? undefined : options?.model;
+	let compactionIdx = -1;
+	let boundary: CompactionEntry | undefined;
+	let resetIdx = -1;
+	for (let i = 0; i < path.length; i++) {
+		if (compactionIdx < 0 && path[i].type === "compaction") {
+			const entry = read(path[i].id) as CompactionEntry;
+			if (!readModel || canReplayRemoteCompaction(entry.preserveData, readModel)) {
+				compactionIdx = i;
+				boundary = entry;
+			}
+		}
+		if (resetIdx < 0 && path[i].type === "reset_boundary") resetIdx = i;
+	}
+	const compaction = boundary;
+	const selected = new Set<string>();
+	const selectRange = (start: number, end: number) => {
+		for (let i = start; i < end; i++) selected.add(path[i].id);
+	};
+	if (resetIdx >= 0 && (compactionIdx < 0 || resetIdx < compactionIdx)) {
+		selectRange(0, resetIdx + 1);
+	} else if (compaction) {
+		selectRange(0, compactionIdx + 1);
+		const keptIdx = path.findIndex((entry, i) => i > compactionIdx && entry.id === compaction.firstKeptEntryId);
+		const snapshotIdx = compaction.providerReplayThroughEntryId
+			? path.findIndex((entry, i) => i > compactionIdx && entry.id === compaction.providerReplayThroughEntryId)
+			: -1;
+		const remote = getOpenAiRemoteCompactionPayload(compaction);
+		const anthropic = getAnthropicCompactionPayload(compaction.preserveData);
+		if (!remote || options?.transcript) {
+			if (keptIdx >= 0) selectRange(compactionIdx + 1, keptIdx + 1);
+			else if (anthropic && compaction.firstKeptEntryId === "" && snapshotIdx >= 0)
+				selectRange(compactionIdx + 1, snapshotIdx + 1);
+		} else if (snapshotIdx >= 0) selectRange(compactionIdx + 1, snapshotIdx + 1);
+		if (!options?.transcript && snapcompact.getPreservedArchive(compaction.preserveData)) {
+			let remaining = retainedPromptBudget(compaction, options);
+			if (remaining > 0) {
+				const start = keptIdx >= 0 ? keptIdx + 1 : compactionIdx + 1;
+				const end = resetIdx < 0 ? path.length : resetIdx;
+				for (let i = start; i < end; i++) {
+					const metadata = path[i];
+					if (!metadata.userRequest) continue;
+					const text = retainedPromptText(read(metadata.id));
+					if (!text) continue;
+					selected.add(metadata.id);
+					const tokens = Math.ceil(text.length / 4);
+					// Keep one overflow prompt even after an exact fit so the renderer marks the cut.
+					if (tokens > remaining) break;
+					remaining -= tokens;
+				}
+			}
+		}
+		// Active model-call usage includes metadata immediately before the kept
+		// message, up to (but not through) the previous transcript boundary.
+		if (keptIdx >= 0) {
+			for (let i = keptIdx + 1; i < path.length; i++) {
+				const entry = path[i];
+				if (["message", "custom_message", "branch_summary", "compaction", "reset_boundary"].includes(entry.type))
+					break;
+				if (entry.type === "model_usage") selected.add(entry.id);
+			}
+		}
+		if (isRecord(compaction.details) && compaction.details.kind === "experimental-context-rollover") {
+			for (let i = compactionIdx + 1; i < (resetIdx < 0 ? path.length : resetIdx); i++) {
+				if (path[i].userRequest) {
+					selected.add(path[i].id);
+					break;
+				}
+			}
+		}
+	} else selectRange(0, path.length);
+	// Settings precede the emission boundary. Keep one legacy model-inference
+	// assistant only when no explicit default model has superseded it.
+	let inferredAssistant: string | undefined;
+	let explicitDefault = false;
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (
+			["thinking_level_change", "model_change", "service_tier_change", "ttsr_injection", "mode_change"].includes(
+				entry.type,
+			)
+		) {
+			selected.add(entry.id);
+			if (entry.type === "model_change") {
+				const model = read(entry.id);
+				if (model.type === "model_change" && model.model && (model.role ?? "default") === "default")
+					explicitDefault = true;
+			}
+		} else if (!explicitDefault && entry.messageRole === "assistant") inferredAssistant = entry.id;
+	}
+	if (!explicitDefault && inferredAssistant) selected.add(inferredAssistant);
+	// The notebook may live before a compaction, but never before a reset.
+	for (let i = 0; i < (resetIdx < 0 ? path.length : resetIdx); i++) {
+		if (path[i].customType !== CONTEXT_NOTES_ENTRY_TYPE) continue;
+		const entry = read(path[i].id);
+		if (getContextNotes([entry])) {
+			selected.add(entry.id);
+			break;
+		}
+	}
+	// Keep the latest reset marker even when a later compaction wins, so notes
+	// and rollover request attribution retain their original lower bound.
+	if (resetIdx >= 0) selected.add(path[resetIdx].id);
+	return path.filter(entry => selected.has(entry.id)).map(entry => read(entry.id));
 }
 
 /**
@@ -430,6 +582,14 @@ export function buildSessionContext(
 		path.push(current);
 		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
+	return buildSessionContextFromLeafPath(path, options);
+}
+
+/** Build an already-selected leaf-to-root path, reversing it in place without re-walking historical parents. */
+export function buildSessionContextFromLeafPath(
+	path: SessionEntry[],
+	options?: BuildSessionContextOptions,
+): SessionContext {
 	path.reverse();
 
 	// Extract settings and find compaction
@@ -730,15 +890,13 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
-		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
-		const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
 		const retainedPrompts =
 			snapcompactArchive && snapcompactBlocks
 				? retainedUserTextBlock(
 						path,
 						resetBoundaryIdx + 1,
 						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
-						savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
+						retainedPromptBudget(compaction, options),
 					)
 				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(
