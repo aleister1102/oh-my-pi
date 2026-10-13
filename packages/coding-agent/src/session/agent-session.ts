@@ -2883,7 +2883,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#todo = new TodoTracker(todoHost);
 		this.#scheduledPrompts = new PromptScheduler({
-			entries: () => this.sessionManager.getEntriesView(),
+			entries: () => [...this.sessionManager.iterateEntries("custom")],
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
 				// A fresh session is written lazily at its first answer: a prompt scheduled before one must survive a quit.
@@ -5282,12 +5282,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
 		if (this.#exitRecorded) return;
 		this.#exitRecorded = true;
-		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.getBranch());
-		if (
-			pendingToolCalls.length === 0 &&
-			!this.sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant")
-		) {
-			return;
+		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.iterateBranch());
+		if (pendingToolCalls.length === 0) {
+			let hasAssistant = false;
+			for (const entry of this.sessionManager.iterateBranch("message")) {
+				if (entry.type === "message" && entry.message.role === "assistant") {
+					hasAssistant = true;
+					break;
+				}
+			}
+			if (!hasAssistant) return;
 		}
 		// Another live process owns the session, so this process wrote nothing to
 		// it (its first write would have moved it to a sibling it owns). Writing
@@ -5619,7 +5623,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#buildPersistedMessageKeySet(): Set<string> {
 		const keys = new Set<string>();
-		for (const entry of this.sessionManager.getBranchView()) {
+		for (const entry of this.sessionManager.iterateBranch("message")) {
 			if (entry.type !== "message") continue;
 			const key = sessionMessagePersistenceKey(entry.message);
 			if (key !== undefined) keys.add(key);
@@ -5648,9 +5652,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (key === undefined) return false;
 		const keys = this.#ensurePersistedMessageKeys();
 		if (!keys.has(key)) return false;
-		const branch = this.sessionManager.getBranchView();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
+		for (const entry of this.sessionManager.iterateBranch("message")) {
 			if (entry.type !== "message") continue;
 			if (sessionMessagePersistenceKey(entry.message) !== key) continue;
 			if (!sameMessageContent(entry.message, message)) continue;
@@ -6398,14 +6400,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// checkpoint; locate the toolResult's own entry by identity since the
 					// transient reminder entry follows it (last-entry would branch-cut the
 					// reminder instead of leaving it on the active path).
-					const entries = this.sessionManager.getEntries();
 					let checkpointEntryId: string | null = null;
-					for (let i = entries.length - 1; i >= 0; i--) {
-						const entry = entries[i];
-						if (entry.type === "message" && entry.message === event.message) {
-							checkpointEntryId = entry.id;
-							break;
-						}
+					for (const entry of this.sessionManager.iterateEntries("message")) {
+						if (entry.type === "message" && entry.message === event.message) checkpointEntryId = entry.id;
 					}
 					if (this.#checkpointState) {
 						this.#checkpointState.checkpointEntryId = checkpointEntryId;
@@ -9447,7 +9444,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionFile = this.sessionManager.getSessionFile();
 		let cached = this.#sessionInit;
 		if (!cached || cached.sessionFile !== sessionFile) {
-			cached = { sessionFile, init: extractSessionInit(this.sessionManager.getEntries()) };
+			cached = {
+				sessionFile,
+				init: extractSessionInit(
+					this.sessionManager.getBranchMatching(metadata => metadata.type === "session_init"),
+				),
+			};
 			this.#sessionInit = cached;
 		}
 		const { init } = cached;
@@ -10185,9 +10187,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		const historyHasEval = this.sessionManager
-			.getBranch()
-			.some(entry => entry.type === "message" && isEvalActivity(entry.message));
+		let historyHasEval = false;
+		for (const entry of this.sessionManager.iterateBranch("message")) {
+			if (entry.type === "message" && isEvalActivity(entry.message)) {
+				historyHasEval = true;
+				break;
+			}
+		}
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {
@@ -10539,11 +10545,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let completed: CompletedRewindState | undefined;
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
-		const branch = this.sessionManager.getBranchView();
-		// /clear cancels checkpoints as well as clearing messages, including on resume.
-		const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-		for (let i = start; i < branch.length; i++) {
-			const entry = branch[i]!;
+		for (const entry of this.sessionManager.iterateBranch()) {
+			// /clear cancels checkpoints as well as clearing messages, including on resume.
+			if (entry.type === "reset_boundary") {
+				completed = undefined;
+				pending = undefined;
+				messageCount = 0;
+				continue;
+			}
 			if (entry.type === "message") messageCount++;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
@@ -10844,7 +10853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#syncBranchRegistries(): void {
 		this.#modelMentions.syncFromBranch();
-		this.#atomRefs.syncFromBranch(this.sessionManager.getBranch());
+		this.#atomRefs.syncFromBranch(this.sessionManager.iterateBranch("message"));
 	}
 
 	async #ensureKeptVideoFiles(images: readonly ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
@@ -16629,7 +16638,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a model, or with nothing left unfinished.
 	 */
 	async restoreInterruptedTurn(continuing: ContinuingSubagents = {}): Promise<boolean> {
-		const branch = this.sessionManager.getBranch();
+		const branch = this.sessionManager.getContextBranch();
 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
 		const model = this.model;
 		if (!model) return false;
@@ -17574,7 +17583,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
-				this.sessionManager.getBranch(),
+				this.sessionManager.iterateBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
 			);
 			uiTeardown = this.#beginSessionUiTeardown();
@@ -17625,7 +17634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const model = this.model;
 			if (model) {
-				const interruptedTurnAbort = createInterruptedTurnAbortMessage(this.sessionManager.getBranch(), {
+				const interruptedTurnAbort = createInterruptedTurnAbortMessage(this.sessionManager.iterateBranch(), {
 					api: model.api,
 					provider: model.provider,
 					model: model.id,
@@ -17637,10 +17646,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const hasThinkingEntry = this.sessionManager.getBranch().some(entry => entry.type === "thinking_level_change");
-			const hasServiceTierEntry = this.sessionManager
-				.getBranch()
-				.some(entry => entry.type === "service_tier_change");
+			const hasThinkingEntry = [...this.sessionManager.iterateBranch("thinking_level_change")].length > 0;
+			const hasServiceTierEntry = [...this.sessionManager.iterateBranch("service_tier_change")].length > 0;
 			const defaultThinkingLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings));
 			const configuredServiceTierByFamily = cfgTiers.get(this.settings);
 			// Restore the thinking selector. Each change persists the configured
@@ -18001,7 +18008,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				await this.#secrets.load(this.sessionManager.iterateBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#recordActivation();
 				this.#recordModelPreset();
 				this.#bash.markSessionTransition(bashTransition);
@@ -18132,7 +18139,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				await this.#secrets.load(this.sessionManager.iterateBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -18526,7 +18533,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
-		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+		await this.#secrets.load(this.sessionManager.iterateBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
 		// measured against what this branch's model was told. Eval prelude calls stay: their
@@ -18670,10 +18677,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Get all user messages from session for branch selector.
 	 */
 	getUserMessagesForBranching(): Array<{ entryId: string; text: string }> {
-		const entries = this.sessionManager.getEntries();
 		const result: Array<{ entryId: string; text: string }> = [];
 
-		for (const entry of entries) {
+		for (const entry of this.sessionManager.iterateEntries("message")) {
 			if (entry.type !== "message") continue;
 			if (entry.message.role !== "user") continue;
 
