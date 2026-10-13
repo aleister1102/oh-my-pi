@@ -4,6 +4,7 @@
  * vibe tools and restores the pre-vibe active toolset exactly, including the empty set.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
@@ -276,22 +277,23 @@ describe("InteractiveMode vibe mode toggle", () => {
 			return rehydrate(parent);
 		});
 
-		const reading = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const readText = storage.readText.bind(storage);
-		vi.spyOn(storage, "readText").mockImplementation(async filePath => {
-			if (filePath === sessionFile) {
-				reading.resolve();
-				await release.promise;
-			}
-			return readText(filePath);
-		});
-		const switching = h.session.switchSession(sessionFile);
-		await reading.promise;
+		// The file-backed resume reads through its own descriptor, so observe the
+		// journal open itself: scope suspension must already have happened by then.
+		const openSync = fs.openSync;
+		let suspendedBeforeRead: number | undefined;
+		const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
+			if (suspendedBeforeRead === undefined && path.resolve(String(args[0])) === path.resolve(sessionFile))
+				suspendedBeforeRead = suspend.mock.calls.length;
+			return openSync(...args);
+		}) as typeof fs.openSync);
+		let switched: boolean;
+		try {
+			switched = await h.session.switchSession(sessionFile);
+		} finally {
+			openSpy.mockRestore();
+		}
+		expect(switched).toBe(true);
 		// Workers are suspended before the transcript is reread.
-		const suspendedBeforeRead = suspend.mock.calls.length;
-		release.resolve();
-		expect(await switching).toBe(true);
 		expect(suspendedBeforeRead).toBe(1);
 
 		expect(h.mode.vibeModeEnabled).toBe(true);
