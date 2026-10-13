@@ -1389,7 +1389,7 @@ export async function createSessionManager(
 	// an explicit startup goal starts fresh.
 	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
 		const manager = await continueRecent();
-		if (manager.getEntries().length > 0) parsed.continue = true;
+		if (manager.getEntryCount() > 0) parsed.continue = true;
 		return manager;
 	}
 	return undefined;
@@ -2147,7 +2147,7 @@ export async function runRootCommand(
 		}
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {
-			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranch());
+			const pendingToolWarning = describePendingToolCalls(sessionManager.iterateBranch());
 			if (pendingToolWarning) {
 				logger.warn("Resumed session has pending tool calls", {
 					sessionId: sessionManager.getSessionId(),
