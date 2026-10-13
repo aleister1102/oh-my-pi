@@ -52,7 +52,7 @@ import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
-import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
+import type { SessionContext, SessionContextEntryMetadata, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
@@ -207,6 +207,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	 * session homed on a subagent worker, which the task executor creates under the process agent dir.
 	 */
 	getRecapJournalPath?(): string | undefined;
+	/** Current-branch entries whose payload-free metadata matches `predicate`, in path order. */
+	getBranchMatching(predicate: (metadata: SessionContextEntryMetadata) => boolean): SessionEntry[];
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
 	appendCustomEntry(customType: string, data?: unknown): void;
 	/** Flush pending writes to disk. */

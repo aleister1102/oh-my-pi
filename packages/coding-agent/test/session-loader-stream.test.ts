@@ -136,6 +136,61 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		const stream = await sessionLoader.loadEntriesFromFileStream(path.join(dir, "does-not-exist.jsonl"));
 		expect(stream).toMatchObject({ entries: [], titleSlot: undefined, malformedRecords: 0 });
 	});
+
+	it("keeps only the first JSON value of a physical line that holds two values, then resumes on the next line", async () => {
+		const first = msg("p1", "s1", "first");
+		const second = msg("p2", "p1", "second");
+		const content = `${JSON.stringify(HEADER)}\n${first} ${second}\n${msg("tail", "s1", "after")}\n`;
+		const file = writeTemp(content);
+		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
+
+		expect(ids(loaded.entries)).toEqual(["s1", "p1", "tail"]);
+		expect(loaded.malformedRecords).toBe(1);
+	});
+
+	it("recovers a valid prefix before trailing junk, honoring maxRecords without a malformed callback", async () => {
+		const content = `${msg("pre", "s1", "prefix")} junk\n${msg("tail", "s1", "after")}\n`;
+		const file = writeTemp(content);
+		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
+		expect(ids(loaded.entries)).toEqual(["pre", "tail"]);
+		expect(loaded.malformedRecords).toBe(1);
+
+		const capped: string[] = [];
+		let capMalformed = 0;
+		await sessionLoader.visitEntriesFromFileStream(file, entry => void capped.push(entry.id), {
+			maxRecords: 1,
+			onMalformedRecord: () => {
+				capMalformed++;
+			},
+		});
+		expect(capped).toEqual(["pre"]);
+		expect(capMalformed).toBe(0);
+	});
+
+	it("demands only the valid JSON prefix of a positioned entry and reads its exact Unicode value", async () => {
+		const text = "café 漢字 🙂";
+		const headerLine = `${JSON.stringify(HEADER)}\n`;
+		const preLine = msg("pre", "s1", text);
+		const file = writeTemp(`${headerLine}${preLine} junk\n${msg("tail", "s1", "after")}\n`);
+		const positions = new Map<string, Parameters<typeof sessionLoader.readPositionedSessionEntry>[1]>();
+		const resume = await sessionLoader.visitSessionFileForResume(file, (entry, position) => {
+			positions.set(entry.id, position);
+		});
+		try {
+			const position = positions.get("pre");
+			if (!position || resume.sourceFd === undefined) throw new Error("missing positioned entry or source fd");
+			expect(position.offset).toBe(Buffer.byteLength(headerLine));
+			expect(position.length).toBe(Buffer.byteLength(preLine));
+			expect(sessionLoader.readPositionedSessionEntry(resume.sourceFd, position)).toMatchObject({
+				type: "message",
+				id: "pre",
+				parentId: "s1",
+				message: { content: [{ type: "text", text }] },
+			});
+		} finally {
+			if (resume.sourceFd !== undefined) fs.closeSync(resume.sourceFd);
+		}
+	});
 });
 
 describe("visitEntriesFromFileStream", () => {
