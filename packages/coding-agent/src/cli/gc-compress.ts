@@ -2,7 +2,7 @@
  * In-place transparent filesystem compression for cold session files. Compressed
  * files keep their path, bytes, and mtime; the filesystem inflates them on read.
  *
- * - APFS (macOS): `ditto --hfsCompression` writes compressed copies that are
+ * - APFS (macOS): ditto or Applesauce writes compressed copies that are
  *   verified and renamed over the originals; a later write stores the file uncompressed.
  * - NTFS (Windows): `compact /c` sets LZNT1 compression on each file in place.
  */
@@ -12,9 +12,10 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { COMPRESS_SCRATCH_PREFIX } from "@oh-my-pi/omp-stats/parser";
-import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, normalizePathForComparison } from "@oh-my-pi/pi-utils";
 import { FileSessionStorage } from "../session/session-storage";
 import { sha256File } from "../utils/file-hash";
+import type { ApfsCompressor } from "./gc-settings";
 
 const SCRATCH_GLOB = new Bun.Glob(`**/${COMPRESS_SCRATCH_PREFIX}*`);
 /** Written into each scratch dir first, so the sweep recursively removes only dirs gc created. */
@@ -145,13 +146,24 @@ export async function compressCandidate(file: string): Promise<CompressCandidate
 	};
 }
 
+function isWithinNormalizedRoot(root: string, candidate: string): boolean {
+	return candidate === root || candidate.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`);
+}
+
 /**
  * Count, and with `apply` remove, scratch dirs under `roots` a killed run left
  * behind; the caller's gc lock rules out a live one. Only a dir holding the owner
  * marker is removed recursively; an unmarked one is gc's only while empty.
+ * Scratch dirs inside or containing protected artifact roots are ignored.
  */
-export async function sweepCompressScratch(roots: string[], apply: boolean, errors: string[]): Promise<number> {
+export async function sweepCompressScratch(
+	roots: string[],
+	apply: boolean,
+	errors: string[],
+	excludedArtifacts?: ReadonlySet<string>,
+): Promise<number> {
 	let found = 0;
+	const excludedRoots = excludedArtifacts ? [...excludedArtifacts] : [];
 	for (const root of roots) {
 		const dirs: string[] = [];
 		try {
@@ -163,6 +175,19 @@ export async function sweepCompressScratch(roots: string[], apply: boolean, erro
 			continue;
 		}
 		for (const dir of dirs) {
+			if (excludedRoots.length > 0) {
+				const normalizedDir = normalizePathForComparison(dir);
+				if (
+					excludedRoots.some(
+						root =>
+							isWithinNormalizedRoot(root, normalizedDir) ||
+							// A recursive removal must not cross into a protected artifact tree.
+							isWithinNormalizedRoot(normalizedDir, root),
+					)
+				) {
+					continue;
+				}
+			}
 			try {
 				if (!(await fs.lstat(dir)).isDirectory()) continue;
 				const owned = await fs.exists(path.join(dir, SCRATCH_OWNER_MARKER));
@@ -183,13 +208,15 @@ export async function sweepCompressScratch(roots: string[], apply: boolean, erro
  * Compress `candidates` in place; the caller holds whatever lease keeps writers off them.
  *
  * APFS: each dir's files are copied compressed into a scratch dir beside them, and
- * a copy replaces its original only when size and SHA-256 match and the original
- * is unchanged since selection. `transcripts` swap under the session publish lock.
+ * a copy replaces its original only when size and SHA-256 match, its nanosecond
+ * mtime is preserved, and the original is unchanged since selection.
+ * `transcripts` swap under the session publish lock.
  */
 export async function compressFilesInPlace(
 	candidates: CompressCandidate[],
 	method: CompressMethod,
 	transcripts: ReadonlySet<string>,
+	apfsCompressor: ApfsCompressor = "ditto",
 ): Promise<CompressBatchResult> {
 	const result: CompressBatchResult = { compressed: 0, allocatedAfter: 0, errors: [] };
 	if (method === "ntfs") {
@@ -197,7 +224,9 @@ export async function compressFilesInPlace(
 		return result;
 	}
 	for (const [dir, group] of Map.groupBy(candidates, candidate => path.dirname(candidate.path))) {
-		for (const batch of chunks(group, DITTO_BATCH)) await compressBatch(dir, batch, transcripts, result);
+		for (const batch of chunks(group, DITTO_BATCH)) {
+			await compressBatch(dir, batch, transcripts, result, apfsCompressor);
+		}
 	}
 	return result;
 }
@@ -208,7 +237,11 @@ export async function compressFilesInPlace(
  * but writes plain copies (#16244), and policy can disable NTFS compression. Throws
  * when the tool itself fails, so a broken run is not mistaken for an uncompressing volume.
  */
-export async function compressionWorks(dir: string, method: CompressMethod): Promise<boolean> {
+export async function compressionWorks(
+	dir: string,
+	method: CompressMethod,
+	apfsCompressor: ApfsCompressor = "ditto",
+): Promise<boolean> {
 	const scratch = await fs.mkdtemp(path.join(dir, COMPRESS_SCRATCH_PREFIX));
 	try {
 		await Bun.write(path.join(scratch, SCRATCH_OWNER_MARKER), "");
@@ -216,7 +249,7 @@ export async function compressionWorks(dir: string, method: CompressMethod): Pro
 		await Bun.write(probe, "omp gc compression probe\n".repeat(10_000));
 		const candidate = await compressCandidate(probe);
 		if (!candidate) return false;
-		const batch = await compressFilesInPlace([candidate], method, new Set());
+		const batch = await compressFilesInPlace([candidate], method, new Set(), apfsCompressor);
 		if (batch.errors.length > 0) throw new Error(batch.errors.join("; "));
 		return batch.compressed === 1;
 	} finally {
@@ -267,35 +300,63 @@ async function compressBatch(
 	batch: CompressCandidate[],
 	transcripts: ReadonlySet<string>,
 	result: CompressBatchResult,
+	apfsCompressor: ApfsCompressor,
 ): Promise<void> {
 	// Every candidate counts at its current allocation until its compressed copy replaces it.
 	for (const candidate of batch) result.allocatedAfter += candidate.allocated;
 	let scratch: string | undefined;
 	try {
 		// A fresh directory: a pre-existing one with this name is never gc's to remove.
-		scratch = await fs.mkdtemp(path.join(dir, COMPRESS_SCRATCH_PREFIX));
-		await Bun.write(path.join(scratch, SCRATCH_OWNER_MARKER), "");
-		const paths = batch.map(candidate => candidate.path);
+		const scratchDir = await fs.mkdtemp(path.join(dir, COMPRESS_SCRATCH_PREFIX));
+		scratch = scratchDir;
+		await Bun.write(path.join(scratchDir, SCRATCH_OWNER_MARKER), "");
+		const sources = batch.map(candidate => candidate.path);
 		const digests: string[] = [];
-		for (const group of chunks(paths, HASH_CONCURRENCY)) digests.push(...(await Promise.all(group.map(sha256File))));
-		const copy = await $`ditto --hfsCompression ${paths} ${scratch}`.quiet().nothrow();
+		for (const group of chunks(sources, HASH_CONCURRENCY))
+			digests.push(...(await Promise.all(group.map(sha256File))));
+		const dittoFlag = apfsCompressor === "applesauce" ? "--nohfsCompression" : "--hfsCompression";
+		const copy = await $`ditto ${dittoFlag} ${sources} ${scratchDir}`.quiet().nothrow();
 		if (copy.exitCode !== 0) {
 			result.errors.push(`${dir}: ditto exited ${copy.exitCode}: ${copy.stderr.toString().trim()}`);
 			return;
 		}
+		const copyPaths = sources.map(file => path.join(scratchDir, path.basename(file)));
+		if (apfsCompressor === "applesauce") {
+			for (const copyPath of copyPaths) {
+				if (!(await fs.lstat(copyPath)).isFile()) {
+					result.errors.push(`${copyPath}: refusing to run applesauce on a non-regular copy`);
+					return;
+				}
+			}
+			const run = await $`applesauce compress --verify ${copyPaths}`.quiet().nothrow();
+			if (run.exitCode !== 0) {
+				const output = run.stderr.toString().trim() || run.stdout.toString().trim();
+				result.errors.push(`${dir}: applesauce exited ${run.exitCode}${output ? `: ${output}` : ""}`);
+				return;
+			}
+		}
 		const storage = new FileSessionStorage();
 		for (const [index, candidate] of batch.entries()) {
-			const copyPath = path.join(scratch, path.basename(candidate.path));
+			const copyPath = copyPaths[index];
 			try {
-				const copied = await fs.lstat(copyPath);
-				if (copied.size !== candidate.bytes || (await sha256File(copyPath)) !== digests[index]) {
+				const copied = await fs.lstat(copyPath, { bigint: true });
+				if (
+					!copied.isFile() ||
+					copied.size !== BigInt(candidate.bytes) ||
+					(await sha256File(copyPath)) !== digests[index]
+				) {
 					result.errors.push(`${candidate.path}: compressed copy does not match the original`);
 					continue;
 				}
+				if (copied.mtimeNs !== candidate.mtimeNs) {
+					result.errors.push(`${candidate.path}: compressed copy does not preserve the original mtime`);
+					continue;
+				}
+				const allocated = Number(copied.blocks) * 512;
 				// Incompressible: APFS stored the copy uncompressed, so the original stays.
-				if (copied.blocks * 512 >= candidate.allocated) continue;
-				// ditto copied the nanosecond mtime; the rename keeps it. Transcripts swap under
-				// the session publish lock, serializing against appends from any omp binary.
+				if (allocated >= candidate.allocated) continue;
+				// Transcripts swap under the session publish lock, serializing against
+				// appends from any omp binary.
 				const unchanged = () => unchangedSinceSelection(candidate);
 				if (transcripts.has(candidate.path)) {
 					if (!storage.replaceSessionFileSync(candidate.path, copyPath, unchanged)) continue;
@@ -303,7 +364,7 @@ async function compressBatch(
 					if (!unchanged()) continue;
 					fsSync.renameSync(copyPath, candidate.path);
 				}
-				recordCompressed(result, candidate, copied.blocks * 512);
+				recordCompressed(result, candidate, allocated);
 			} catch (error) {
 				result.errors.push(`${candidate.path}: ${errorMessage(error)}`);
 			}
