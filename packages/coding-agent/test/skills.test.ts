@@ -424,7 +424,7 @@ describe("collision handling", () => {
 			expect(alias).toMatch(/^My-Skills-[^/]+\/calendar$/);
 			const resolved = await new SkillProtocolHandler().resolve(parseInternalUrl(`skill://${alias}`)!, { skills });
 			expect(resolved.content).toContain("Calendar (Second)");
-			expect(parseSkillInvocation(`/skill:${alias}`)?.name).toBe(alias);
+			expect(parseSkillInvocation(`/skill:${alias}`)?.names).toEqual([alias]);
 		} finally {
 			await removeWithRetries(spaced);
 		}
@@ -507,38 +507,38 @@ describe("collision handling", () => {
 describe("parseSkillInvocation", () => {
 	const shellPath = `\${HOME}/bin`;
 	it.each([
-		["a bare leading command", "/skill:foo", { name: "foo", args: "", prompt: "/skill:foo" }],
+		["a bare leading command", "/skill:foo", { names: ["foo"], args: "", prompt: "/skill:foo" }],
 		[
 			"args after the first space",
 			"/skill:foo focus on auth",
-			{ name: "foo", args: "focus on auth", prompt: "/skill:foo focus on auth" },
+			{ names: ["foo"], args: "focus on auth", prompt: "/skill:foo focus on auth" },
 		],
 		[
 			"a name ended by a newline",
 			"/skill:foo\nfocus on auth",
-			{ name: "foo", args: "focus on auth", prompt: "/skill:foo\nfocus on auth" },
+			{ names: ["foo"], args: "focus on auth", prompt: "/skill:foo\nfocus on auth" },
 		],
 		[
 			"leading whitespace",
 			"  /skill:foo focus on auth",
-			{ name: "foo", args: "focus on auth", prompt: "/skill:foo focus on auth" },
+			{ names: ["foo"], args: "focus on auth", prompt: "/skill:foo focus on auth" },
 		],
 		// Mid-prompt tokens thread the surrounding prose through as args (#3913).
 		[
 			"a mid-prompt token after typed text",
 			"fix the auth bug /skill:security-scan ",
-			{ name: "security-scan", args: "fix the auth bug", prompt: "fix the auth bug /skill:security-scan" },
+			{ names: ["security-scan"], args: "fix the auth bug", prompt: "fix the auth bug /skill:security-scan" },
 		],
 		[
 			"prose on both sides",
 			"leading /skill:foo trailing",
-			{ name: "foo", args: "leading trailing", prompt: "leading /skill:foo trailing" },
+			{ names: ["foo"], args: "leading trailing", prompt: "leading /skill:foo trailing" },
 		],
 		[
 			"embedded newlines",
 			"explain this\nthen use /skill:security-scan ",
 			{
-				name: "security-scan",
+				names: ["security-scan"],
 				args: "explain this\nthen use",
 				prompt: "explain this\nthen use /skill:security-scan",
 			},
@@ -547,18 +547,18 @@ describe("parseSkillInvocation", () => {
 		[
 			"`$` followed by prose",
 			"$echo /skill:reviewer",
-			{ name: "reviewer", args: "$echo", prompt: "$echo /skill:reviewer" },
+			{ names: ["reviewer"], args: "$echo", prompt: "$echo /skill:reviewer" },
 		],
 		[
 			"a braced shell variable prefix",
 			`${shellPath} /skill:foo`,
-			{ name: "foo", args: shellPath, prompt: `${shellPath} /skill:foo` },
+			{ names: ["foo"], args: shellPath, prompt: `${shellPath} /skill:foo` },
 		],
 		[
 			"a collision-namespaced skill mid-prompt",
 			"fix the bug /skill:superpowers/tdd focus on auth",
 			{
-				name: "superpowers/tdd",
+				names: ["superpowers/tdd"],
 				args: "fix the bug focus on auth",
 				prompt: "fix the bug /skill:superpowers/tdd focus on auth",
 			},
@@ -601,7 +601,29 @@ describe("parseSkillInvocation", () => {
 		);
 		for (const item of suggestions?.items ?? []) {
 			const accepted = provider.applyCompletion(lines, 0, before.length, item, suggestions?.prefix ?? "");
-			expect(parseSkillInvocation(accepted.lines[0]!)?.name).toBe(item.value.slice("skill:".length));
+			expect(parseSkillInvocation(accepted.lines[0]!)?.names).toEqual([item.value.slice("skill:".length)]);
 		}
+	});
+
+	it("parses multiple skill tokens in draft order without duplicates", () => {
+		expect(parseSkillInvocation("/skill:foo /skill:bar do it")).toEqual({
+			names: ["foo", "bar"],
+			args: "do it",
+			prompt: "/skill:foo /skill:bar do it",
+		});
+		expect(parseSkillInvocation("/skill:foo x /skill:foo")).toEqual({
+			names: ["foo"],
+			args: "x",
+			prompt: "/skill:foo x /skill:foo",
+		});
+	});
+
+	it("threads unknown skill tokens into args when filtered by isKnown predicate", () => {
+		expect(parseSkillInvocation("/skill:typo /skill:real go", undefined, name => name === "real")).toEqual({
+			names: ["real"],
+			args: "/skill:typo go",
+			prompt: "/skill:typo /skill:real go",
+		});
+		expect(parseSkillInvocation("/skill:foo go", undefined, () => false)).toBeUndefined();
 	});
 });

@@ -209,8 +209,8 @@ import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
 	type BuiltSkillPromptMessage,
 	isSkillListed,
-	loadSkillPrompt,
-	parseSkillInvocation,
+	type LoadedSkillPrompt,
+	loadSkillPrompts,
 	readonlySkillCopy,
 	renderSkillPromptMessage,
 	splitSkillDraft,
@@ -12924,45 +12924,55 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Load a user-invoked skill and authorize model tags in its arguments. A stale skill (its plugin
-	 * install was replaced or deleted) is read from this session's rediscovered same-named skill.
+	 * Load user-invoked skills and authorize their model tags and secret references. A stale skill
+	 * (its plugin install was replaced or deleted) is read from this session's rediscovered skill.
 	 */
 	async buildUserSkillPrompt(
-		skill: Pick<Skill, "name" | "filePath" | "baseDir">,
+		skills: readonly Pick<Skill, "name" | "filePath" | "baseDir">[],
 		input: SkillPromptInput,
-	): Promise<BuiltSkillPromptMessage> {
-		const loaded = await loadSkillPrompt(skill, this);
-		return this.renderUserSkillPrompt(loaded.skill, input, loaded.body);
-	}
-
-	/** Render an already-loaded skill only after the invoking submission is still current. */
-	async renderUserSkillPrompt(
-		skill: Pick<Skill, "name" | "filePath" | "baseDir">,
-		input: SkillPromptInput,
-		body: string,
 	): Promise<BuiltSkillPromptMessage> {
 		const sessionId = this.sessionId;
+		const loaded = await loadSkillPrompts(skills, this);
+		if (sessionId !== this.sessionId) throw new PromptDroppedError();
+		return this.renderUserSkillPrompt(loaded, input);
+	}
+
+	/** Render already-loaded skills only after the invoking submission is still current. */
+	async renderUserSkillPrompt(
+		loaded: readonly LoadedSkillPrompt[],
+		input: SkillPromptInput,
+	): Promise<BuiltSkillPromptMessage> {
+		const sessionId = this.sessionId;
+		const paths = new Map(loaded.map(({ skill }) => [skill.name, skill.filePath]));
 		const authored = input.richText ?? input.prompt;
+		const draft = authored === undefined ? undefined : splitSkillDraft(authored, name => paths.get(name));
 		const original =
-			authored === undefined ? undefined : await this.#prepareUserInput(input.prompt ?? "", authored, true);
+			authored === undefined
+				? undefined
+				: await this.#prepareUserInput(input.prompt ?? "", draft?.richText ?? authored, true);
 		if (sessionId !== this.sessionId) throw new PromptDroppedError();
 		const richText = original?.richText;
-		const split = richText ? splitSkillDraft(richText, skill.name, skill.filePath) : undefined;
-		const separate =
-			input.prompt !== undefined && parseSkillInvocation(input.prompt, input.richText)?.args !== input.args;
-		const args = split && !separate ? undefined : await this.#prepareUserInput(input.args, input.argsRichText, true);
+		const split = richText === undefined ? undefined : splitSkillDraft(richText, name => paths.get(name));
+		const draftArgs =
+			draft &&
+			split &&
+			split.names.length === draft.names.length &&
+			richTextToPlainCopy(draft.argsRichText).trim() === input.args
+				? split.argsRichText
+				: undefined;
+		const args =
+			draftArgs === undefined ? await this.#prepareUserInput(input.args, input.argsRichText, true) : undefined;
 		if (sessionId !== this.sessionId) throw new PromptDroppedError();
-		const argsRichText = args?.richText ?? (separate ? undefined : split?.argsRichText);
+		const argsRichText = args ? (args.richText ?? [args.display.trim()]) : draftArgs;
 		const obfuscator = this.#obfuscator;
 		return renderSkillPromptMessage(
-			skill,
+			loaded,
 			{
 				args: args?.display ?? (argsRichText ? richTextToPlainCopy(argsRichText) : input.args),
 				prompt: split ? richTextToPlainCopy(split.richText) : (original?.display ?? input.prompt),
 				richText: split?.richText ?? richText,
 				argsRichText,
 			},
-			body,
 			"user",
 			{
 				maskRichText: obfuscator?.obfuscates() ? rich => obfuscateRichText(rich, obfuscator) : undefined,
