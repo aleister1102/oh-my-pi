@@ -211,7 +211,13 @@ function makeSession(
 		getAsyncJobSnapshot: () => ({ running: runningJobIds.map(id => ({ id })) }),
 		hasBuiltInTool: () => true,
 		requests: new RequestMonitor(),
-		sessionManager: { getCwd: () => process.cwd(), getEntries: () => messages, getConversationTip: () => undefined },
+		sessionManager: {
+			getCwd: () => process.cwd(),
+			getEntries: () => messages,
+			getEntryCount: () => messages.length,
+			iterateEntries: () => [],
+			getConversationTip: () => undefined,
+		},
 	};
 
 	return {

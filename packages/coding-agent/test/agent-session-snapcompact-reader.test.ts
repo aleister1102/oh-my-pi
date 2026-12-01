@@ -4,12 +4,14 @@
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import * as harness from "./helpers/t-agent-session-7";
@@ -245,14 +247,81 @@ describe("snapcompact archive read by another model", () => {
 		expect(archiveScans).toHaveBeenCalledTimes(firstScans);
 	});
 
-	it("looks up a summary no archive backs once per branch, not once per side request", async () => {
+	it("looks up a summary no archive backs once per branch, not once per side request or append", async () => {
 		const sessionManager = SessionManager.inMemory();
 		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
 		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
 		const { session } = startSession(sessionManager, gpt);
-		const branchLookups = vi.spyOn(sessionManager.getBranchView(), "findLast");
-		for (let call = 0; call < 3; call++) expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
+		const branchLookups = vi.spyOn(sessionManager, "findLastBranchEntry");
+		for (let call = 0; call < 3; call++) {
+			expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
+			sessionManager.appendMessage({ role: "user", content: `Turn ${call}.`, timestamp: Date.now() });
+		}
 		expect(branchLookups).toHaveBeenCalledTimes(1);
+	});
+
+	// Replay reads the archive's compaction, not the history before it.
+	it("sends Claude no reasoning from a reopened journal without reading the history before the archive", async () => {
+		await using dir = await TempDir.create("@omp-snapcompact-reopen-");
+		const created = SessionManager.create(dir.path(), dir.path());
+		const oldId = created.appendMessage({
+			role: "toolResult",
+			toolCallId: "old-read",
+			toolName: "read",
+			content: [{ type: "text", text: "old ".repeat(50_000) }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const writer = await setup(gpt, EXTENSION_SUMMARY, created);
+		const expected = requestContent(
+			await writer.session.convertMessagesToLlm(writer.session.messages, undefined, claude),
+		);
+		await created.flush();
+		const file = created.getSessionFile()!;
+		await created.close();
+
+		const reopened = await SessionManager.open(file, dir.path());
+		const { session } = startSession(reopened, gpt);
+		await reopened.flush();
+		await setImmediate();
+		Bun.gc(true);
+		await setImmediate();
+		Bun.gc(true);
+		const reads = vi.spyOn(sessionLoader, "readPositionedSessionEntry");
+		const { text, images } = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expect(reads.mock.calls.map(([, position]) => position.id)).not.toContain(oldId);
+		expect(text).toContain(EXTENSION_FACT);
+		expect(text).not.toContain(REASONING);
+		expect(reopened.getEntry(oldId)).toMatchObject({ id: oldId, type: "message" });
+		expect(reads.mock.calls.map(([, position]) => position.id)).toContain(oldId);
+		expect(images.length).toBeGreaterThan(0);
+		expect(images).toEqual(expected.images);
+	});
+
+	// A miss holds only until the branch revision moves, so an archive attached later is found.
+	it("finds an archive attached by an in-place update after a cached miss", async () => {
+		const archived = await setup(gpt, EXTENSION_SUMMARY);
+		const plain = SessionManager.inMemory();
+		const keptId = plain.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		plain.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+		const { session } = startSession(plain, gpt);
+		const before = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expect(before.images).toEqual([]);
+		expect(before.text).toContain(EXTENSION_FACT);
+
+		const latest = () => {
+			const entry = plain.getBranch().findLast(item => item.type === "compaction");
+			if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
+			return entry;
+		};
+		const entry = latest();
+		entry.preserveData = archived.original.preserveData;
+		plain.updateEntry(entry);
+		const after = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expect(after.text).not.toContain(REASONING);
+		const variant = snapcompact.getPreservedArchive(latest().preserveData)!.withoutThinking!;
+		expect(after.images.length).toBeGreaterThan(0);
+		expect(after.images).toEqual(variant.archive.frames.map(frame => frame.data));
 	});
 
 	it("sends text without reasoning and no frames when the variant cannot be rendered", async () => {
