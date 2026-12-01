@@ -123,6 +123,7 @@ interface View {
 	readonly focused: boolean;
 	/** Whether editors draw their caret; off while the terminal's own cursor marks it (`showHardwareCursor`). */
 	readonly drawCaret: boolean;
+	readonly ghost?: string;
 }
 
 /** A column of rows, the highlighted row's range, and overlays to draw over it. */
@@ -176,6 +177,7 @@ function caretRows(
 	draw: boolean,
 	placeholder?: string,
 	selection?: { readonly from: number; readonly to: number } | null,
+	ghost?: string,
 ): { rows: string[]; caret: { row: number; col: number } } {
 	const flat = text.replace(/[\n\r\t]/g, " ");
 	if (!flat) {
@@ -185,22 +187,31 @@ function caretRows(
 	const at = Math.max(0, Math.min(cursor, flat.length));
 	const layout = textareaRows(layouts, flat, editorWrapWidth(width, 0));
 	const caretRow = rowOf(layout, at);
+	const caretCol = caretColumn(flat, layout[caretRow]!, at);
 	// Past the row's text (its end, or a space a soft break swallowed) the caret is a blank cell; inside a grapheme
 	// (a ZWJ sequence, a combining mark), it is on the grapheme's start.
 	const grapheme = at < layout[caretRow]!.textEnd ? segmentGraphemes(flat).containing(at) : undefined;
 	const start = grapheme?.index ?? at;
 	const marked = selection && selection.to > selection.from ? selection : undefined;
+	// At the end of the text a completion `ghost` takes the caret's place: its first character is the caret cell
+	// and the rest trails dimmed, cut to the cells left on the row.
+	const trail = at >= flat.length && ghost ? truncate(ghost, Math.max(0, width - caretCol), "") : "";
+	const trailFirst = trail ? String.fromCodePoint(trail.codePointAt(0)!) : "";
 	const rows = layout.map((row, r) => {
 		const part = (from: number, to: number) => flat.slice(Math.max(from, row.start), Math.min(to, row.textEnd));
 		if (marked) {
 			const inside = part(marked.from, marked.to);
 			return `${part(row.start, marked.from)}${inside && theme.style("inverse", inside)}${part(marked.to, row.textEnd)}`;
 		}
+		if (r === caretRow && trail) {
+			const head = draw ? theme.style("inverse", trailFirst) : theme.fg("dim", trailFirst);
+			return `${part(row.start, row.textEnd)}${head}${theme.fg("dim", trail.slice(trailFirst.length))}`;
+		}
 		if (r !== caretRow || !draw) return part(row.start, row.textEnd);
 		const ch = grapheme?.segment ?? " ";
 		return `${part(row.start, start)}${theme.style("inverse", ch)}${grapheme ? part(start + ch.length, row.textEnd) : ""}`;
 	});
-	return { rows, caret: { row: caretRow, col: caretColumn(flat, layout[caretRow]!, at) } };
+	return { rows, caret: { row: caretRow, col: caretCol } };
 }
 
 /** Cells before the caret cell: a caret inside a grapheme (a ZWJ sequence, a combining mark) is drawn on its start. */
@@ -214,10 +225,10 @@ function caretColumn(text: string, row: EditorRow, caret: number): number {
 }
 
 /** Paint the caret after wrapping so moving it cannot change word breaks. */
-function paintEditorRow(theme: Theme, text: string, row: EditorRow, caret: number | undefined): string {
+function paintEditorRow(theme: Theme, text: string, row: EditorRow, caret: number | undefined, ghost?: string): string {
 	const part = text.slice(row.start, row.textEnd);
 	if (caret === undefined) return theme.fgResolved("text", part);
-	if (caret >= row.textEnd) return theme.fgResolved("text", `${part}▏`);
+	if (caret >= row.textEnd) return theme.fgResolved("text", `${part}▏`) + (ghost ? theme.fg("dim", ghost) : "");
 	const { index, segment } = segmentGraphemes(part).containing(caret - row.start)!;
 	return theme.fgResolved(
 		"text",
@@ -236,6 +247,7 @@ function appendWrappedEditorRows(
 	width: number,
 	layouts: TextareaLayouts,
 	draw: boolean,
+	ghost?: string,
 ): { end: number; caret: { line: number; col: number } } {
 	const { text, cursor } = line;
 	const indent = Math.min(4, Math.max(0, width - 3));
@@ -244,7 +256,10 @@ function appendWrappedEditorRows(
 	const caretRow = rowOf(rows, cursor);
 	const caret = { line: lines.length + caretRow, col: indent + caretColumn(text, rows[caretRow]!, cursor) };
 	for (let i = 0; i < rows.length; i++) {
-		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, i === caretRow && draw ? cursor : undefined));
+		const onCaret = i === caretRow;
+		// With the terminal's own cursor as the caret, the ghost still trails the text.
+		const trail = onCaret && !draw && ghost && cursor >= rows[i]!.textEnd ? theme.fg("dim", ghost) : "";
+		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, onCaret && draw ? cursor : undefined, ghost) + trail);
 	}
 	return { end: caret.line + 1, caret };
 }
@@ -450,6 +465,7 @@ function optionRows(
 					view.drawCaret,
 					"type your own",
 					model.vim({ kind: "other", field: index })?.selection(),
+					!view.note ? view.ghost : undefined,
 				);
 				column.caret = { line: lines.length + other.caret.row, col: indent + other.caret.col };
 				caretEnd = lines.length + other.caret.row + 1;
@@ -483,7 +499,7 @@ function optionRows(
 		if (view.note && view.note.field === index && view.note.option === row) {
 			const label = flattenLine(spansText(field.options[row]!.label));
 			lines.push(clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width));
-			const note = appendWrappedEditorRows(lines, theme, view.note, width, layouts, view.drawCaret);
+			const note = appendWrappedEditorRows(lines, theme, view.note, width, layouts, view.drawCaret, view.ghost);
 			column.focusEnd = note.end;
 			column.caret = note.caret;
 		}
@@ -579,7 +595,7 @@ function openFieldLines(
 		if (view.note && view.note.field === index) {
 			const label = flattenLine(spansText(field.options[view.note.option]!.label));
 			const rows = [clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width)];
-			const note = appendWrappedEditorRows(rows, theme, view.note, width, layouts, view.drawCaret);
+			const note = appendWrappedEditorRows(rows, theme, view.note, width, layouts, view.drawCaret, view.ghost);
 			column.focusEnd = lines.length + note.end;
 			column.caret = { line: lines.length + note.caret.line, col: note.caret.col };
 			column.overlay = { at: lines.length, rows };
@@ -599,7 +615,17 @@ function openFieldLines(
 				const row = rows[r];
 				const onCaret = r === caretRow;
 				let content = row
-					? paintEditorRow(theme, text, row, onCaret && view.focused && view.drawCaret ? cursor : undefined)
+					? paintEditorRow(
+							theme,
+							text,
+							row,
+							onCaret && view.focused && view.drawCaret ? cursor : undefined,
+							view.ghost,
+						) +
+						// With the terminal's own cursor as the caret, the ghost still trails the text.
+						(onCaret && view.focused && !view.drawCaret && view.ghost && cursor >= row.textEnd
+							? theme.fg("dim", view.ghost)
+							: "")
 					: theme.fgResolved("text", "");
 				if (onCaret) column.caret = { line: lines.length, col: 4 + (row ? caretColumn(text, row, cursor) : 0) };
 				if (r === 0 && text === "") {
@@ -630,7 +656,17 @@ function openFieldLines(
 					text = "•".repeat(Array.from(text).length);
 				}
 				const placeholder = field.placeholder || undefined;
-				const box = caretRows(theme, layouts, text, cursor, room, view.drawCaret, placeholder, selection);
+				const box = caretRows(
+					theme,
+					layouts,
+					text,
+					cursor,
+					room,
+					view.drawCaret,
+					placeholder,
+					selection,
+					view.ghost,
+				);
 				column.caret = { line: lines.length + box.caret.row, col: indent + box.caret.col };
 				for (const row of box.rows) lines.push(head + row);
 			}
@@ -769,13 +805,21 @@ function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
 
 function currentView(model: HtmlFormModel, drawCaret: boolean): View {
 	const note = model.note();
+	const active = model.active();
+	const row = model.row();
+	const ghost = note
+		? model.ghost({ kind: "note" })
+		: active === "submit"
+			? undefined
+			: model.ghost({ kind: model.field(active).kind === "text" ? "text" : "other", field: active });
 	return {
-		active: model.active(),
-		row: model.row(),
+		active,
+		row,
 		dropdown: model.dropdown(),
 		note: note ? { field: note.field, option: note.option, ...noteDisplayLine(note.line) } : undefined,
 		focused: model.focused(),
 		drawCaret,
+		ghost,
 	};
 }
 

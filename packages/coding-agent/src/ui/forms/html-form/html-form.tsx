@@ -9,6 +9,7 @@ import { computed, effect, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tu
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { WordCompletionMethod } from "../../../modes/view-model/prompt/word-completion";
 import type { ChoiceField, FormBlock, FormField, FormSpan, FormSpanStyle } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
 import { keyLabel } from "../../setup/scenes/choice";
@@ -48,6 +49,9 @@ export interface HtmlFormProps {
 	readonly timeout?: number;
 	/** Whether the terminal's cursor marks the caret (`showHardwareCursor`), so the card draws none of its own. */
 	readonly terminalCursor?: () => boolean;
+	/** Prose assistance; passwords, emails, URLs and numbers are excluded. */
+	readonly autocomplete?: WordCompletionMethod;
+	readonly spellingFeatures?: { readonly autocorrect: boolean };
 }
 
 /** TSP token of each form span style; a new style fails to compile until it has one. */
@@ -181,6 +185,7 @@ function OpenField(props: {
 					maxLines={4}
 					text={answer.text.text}
 					cursor={answer.text.cursor}
+					ghost={model.ghost({ kind: "text", field: index })}
 					onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 					placeholder={answer.text.text === "" && field.placeholder ? field.placeholder : undefined}
 					{...vimProps(model, { kind: "text", field: index }, answer.text.cursor)}
@@ -194,6 +199,7 @@ function OpenField(props: {
 				sendable={false}
 				text={secret ? mask(answer.text.text) : answer.text.text}
 				cursor={secret ? 0 : answer.text.cursor}
+				ghost={model.ghost({ kind: "text", field: index })}
 				onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 				placeholder={field.placeholder || undefined}
 				{...vimProps(model, { kind: "text", field: index }, answer.text.cursor)}
@@ -271,6 +277,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 				placeholder="type your own"
 				text={answer.other.text}
 				cursor={answer.other.cursor}
+				ghost={model.ghost({ kind: "other", field: index })}
 				onEdit={edit => model.edit({ kind: "other", field: index }, edit)}
 				{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
 			/>,
@@ -290,6 +297,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 					maxLines={dropdown ? 3 : 1}
 					text={note.line.text}
 					cursor={note.line.cursor}
+					ghost={model.ghost({ kind: "note" })}
 					onEdit={edit => model.edit({ kind: "note" }, edit)}
 					{...vimProps(model, { kind: "note" }, note.line.cursor)}
 				/>
@@ -502,6 +510,12 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 
 export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 	const model = props.model;
+	if (props.autocomplete !== undefined || props.spellingFeatures !== undefined) {
+		model.attachTextAssist(() => ({
+			autocomplete: props.autocomplete,
+			autocorrect: props.spellingFeatures?.autocorrect,
+		}));
+	}
 	const { intro, groups } = model.layout;
 	// The open group (or -1 for the Submit row); each change asks the host to bring it into view again.
 	const openGroup = computed(() => {
