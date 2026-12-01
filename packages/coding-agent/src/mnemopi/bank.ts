@@ -219,9 +219,9 @@ export class MnemopiBank {
 		return this.#run(bank => bank.setBusyTimeout(timeoutMs));
 	}
 
-	/** Consolidates age-eligible working memory of the bank's session, or of every session. */
-	sleep(options: { allSessions?: boolean } = {}): Promise<void> {
-		return this.#run(bank => bank.sleep(options.allSessions === true));
+	/** Consolidates age-eligible working memory, optionally summarizing with the configured LLM. */
+	sleep(options: { allSessions?: boolean; useLlm?: boolean } = {}): Promise<void> {
+		return this.#run(bank => bank.sleep(options.allSessions === true, options.useLlm === true));
 	}
 
 	/** Waits for the bank's background fact extraction. */

@@ -10,14 +10,18 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
-import { callHostLlm, getHostLlmBackend } from "./llm-backends";
+import { compile } from "@oh-my-pi/pi-utils/template";
 import { envFlag, envInt, envString } from "../util/env";
+import { callHostLlm, getHostLlmBackend } from "./llm-backends";
 import {
 	getMnemopiRuntimeOptions,
 	isPiAiModel,
 	type MnemopiLlmCompleteOptions,
 	type MnemopiLlmCompletion,
 } from "./runtime-options";
+import sleepSummaryPrompt from "./sleep-summary.md" with { type: "text" };
+
+const sleepSummaryTemplate = compile(sleepSummaryPrompt);
 
 export interface RemoteLlmOptions {
 	fetch?: FetchImpl;
@@ -251,4 +255,106 @@ export async function callRemoteLlm(
 
 export async function callLocalLlm(_prompt: string): Promise<string | null> {
 	return null;
+}
+
+type SleepLlmRoute = "configured" | "host" | "remote";
+
+function sleepLlmRoute(): SleepLlmRoute | null {
+	if (configuredLlmWillHandleCall()) return "configured";
+	if (hostBackendWillHandleCall()) return "host";
+	return llmEnabled() && llmBaseUrl() !== "" && !envFlag("MNEMOPI_FORCE_LOCAL", false) ? "remote" : null;
+}
+
+function buildSleepPrompt(memories: readonly string[], source: string, remote: boolean): string {
+	const items = memories.filter(Boolean);
+	const fields = {
+		source,
+		memories: items.map(memory => `- ${memory}`).join("\n"),
+		memory_count: String(items.length),
+	};
+	const override = activeLlmOptions()?.consolidationPrompt || envString("MNEMOPI_SLEEP_PROMPT").trim();
+	if (override) {
+		return override.replace(
+			/\{(source|memories|memory_count)\}/g,
+			(_match: string, field: keyof typeof fields) => fields[field],
+		);
+	}
+	return sleepSummaryTemplate.render({ ...fields, remote }).text;
+}
+
+function estimateTokens(text: string): number {
+	return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function sleepPromptBudget(route: SleepLlmRoute): number {
+	const context = route === "host" ? envInt("MNEMOPI_HOST_LLM_N_CTX", 32000) : envInt("MNEMOPI_LLM_N_CTX", 2048);
+	const outputReserve = Math.min(llmMaxTokens(), Math.max(128, Math.floor(context / 4)));
+	return Math.max(64, context - 80 - outputReserve - Math.floor(context * 0.2));
+}
+
+function chunkMemoriesByBudget(memories: readonly string[], available: number, requireAll: boolean): string[][] {
+	const chunks: string[][] = [];
+	let chunk: string[] = [];
+	let tokens = 0;
+	for (const memory of memories) {
+		const cost = estimateTokens(memory) + 1; // Bullet and newline.
+		if (cost > available) {
+			// A partial prompt must not represent rows that sleep will claim as a group.
+			if (requireAll) return [];
+			continue;
+		}
+		if (tokens + cost > available) {
+			chunks.push(chunk);
+			chunk = [];
+			tokens = 0;
+		}
+		chunk.push(memory);
+		tokens += cost;
+	}
+	if (chunk.length > 0) chunks.push(chunk);
+	return chunks;
+}
+
+export async function summarizeMemories(
+	memories: readonly string[],
+	source = "",
+	options: RemoteLlmOptions & { requireAll?: boolean } = {},
+): Promise<string | null> {
+	const route = sleepLlmRoute();
+	if (route === null || memories.length === 0) return null;
+
+	const remote = route === "remote";
+	const budget = sleepPromptBudget(route);
+	const chunks = chunkMemoriesByBudget(
+		memories,
+		budget - estimateTokens(buildSleepPrompt([], source, remote)),
+		options.requireAll ?? false,
+	);
+	const summarizeChunk = async (chunk: readonly string[], chunkSource: string): Promise<string | null> => {
+		const prompt = buildSleepPrompt(chunk, chunkSource, remote);
+		if (estimateTokens(prompt) > budget) return null;
+		if (route === "host") return callHostLlmText(prompt, llmMaxTokens(), 0.3);
+		const raw = remote ? await callRemoteLlm(prompt, 0.3, options) : await callConfiguredCompletion(prompt, 0.3);
+		return raw === null ? null : cleanOutput(raw) || null;
+	};
+
+	const chunkSummaries: string[] = [];
+	for (const chunk of chunks) {
+		const summary = await summarizeChunk(chunk, source);
+		if (summary !== null) {
+			chunkSummaries.push(summary);
+		} else if (options.requireAll) {
+			return null;
+		}
+	}
+
+	if (chunkSummaries.length === 0) {
+		return null;
+	}
+	if (chunkSummaries.length > 1) {
+		const final = await summarizeChunk(chunkSummaries, `${source} [chunked ${chunks.length} parts]`);
+		if (options.requireAll) return final;
+		return final ?? chunkSummaries[0] ?? null;
+	}
+	return chunkSummaries[0] ?? null;
 }
