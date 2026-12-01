@@ -701,7 +701,7 @@ describe("Mnemopi backend lifecycle", () => {
 			expect(transcriptCount(db)).toBe(1);
 		}
 		expect(sleepSpy).toHaveBeenCalledTimes(1);
-		expect(sleepSpy).toHaveBeenCalledWith({ allSessions: true });
+		expect(sleepSpy).toHaveBeenCalledWith({ allSessions: true, useLlm: true });
 
 		entries.push(userEntry("private turn"));
 		await state.dispose();
@@ -836,7 +836,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const retainSpy = vi.spyOn(state, "forceRetainCurrentSession").mockResolvedValue();
 		const perBank = ownedBanks(state).map(memory => ({
 			flush: vi.spyOn(memory, "flushExtractions"),
-			sleep: vi.spyOn(memory, "sleep"),
+			sleep: vi.spyOn(memory, "sleepAsync"),
 			close: vi.spyOn(memory, "close"),
 		}));
 
@@ -969,7 +969,7 @@ describe("Mnemopi backend lifecycle", () => {
 		// must reach every shared bank or the user's enqueue silently no-ops.
 		expect(flush).toHaveBeenCalledTimes(1);
 		expect(sleep).toHaveBeenCalledTimes(1);
-		expect(sleep).toHaveBeenCalledWith({ allSessions: true });
+		expect(sleep).toHaveBeenCalledWith({ allSessions: true, useLlm: true });
 		expect(childRetain).toHaveBeenCalledTimes(1);
 		expect(parentRetain).not.toHaveBeenCalled();
 
