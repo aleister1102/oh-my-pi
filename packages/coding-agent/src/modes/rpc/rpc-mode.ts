@@ -35,7 +35,7 @@ import {
 } from "../../extensibility/extensions";
 import {
 	type BuiltSkillPromptMessage,
-	loadSkillPrompt,
+	loadSkillPrompts,
 	parseSkillInvocation,
 	type Skill,
 	type SkillPromptInput,
@@ -289,7 +289,7 @@ export type RpcSkillCommandSession = Pick<
 export type RpcSkillCommandResult = { agentInvoked: true };
 
 export interface RpcSkillInvocation extends SkillPromptInput {
-	skill: Skill;
+	skills: Skill[];
 }
 
 /**
@@ -299,11 +299,11 @@ export interface RpcSkillInvocation extends SkillPromptInput {
  */
 export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
 	if (!session.skillsSettings?.enableSkillCommands) return null;
-	const parsed = parseSkillInvocation(text, [text]);
+	const parsed = parseSkillInvocation(text, [text], name => session.skills.some(skill => skill.name === name));
 	if (!parsed) return null;
-	const { name, ...input } = parsed;
-	const skill = session.skills.find(candidate => candidate.name === name);
-	return skill ? { skill, ...input } : null;
+	const { names, ...input } = parsed;
+	const skills = names.flatMap(name => session.skills.find(skill => skill.name === name) ?? []);
+	return skills.length > 0 ? { skills, ...input } : null;
 }
 
 /**
@@ -322,7 +322,7 @@ export async function runRpcSkillCommand(
 	images?: ImageContent[],
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
 ): Promise<boolean> {
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
+	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skills, invocation));
 	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
@@ -357,13 +357,13 @@ export async function dispatchRpcSkillPrompt(input: {
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
-	// Read the skill before acknowledging the command so a missing SKILL.md
+	// Read the skills before acknowledging the command so a missing SKILL.md
 	// still fails immediately (a stale one is read from its rediscovered
 	// replacement first). Rendering (and authorizing model tags) happens
 	// only after the in-flight submission survives the currentness check.
-	const loaded = await loadSkillPrompt(invocation.skill, input.session);
+	const loaded = await loadSkillPrompts(invocation.skills, input.session);
 	if (input.isCurrent && !(await input.isCurrent())) return "cancelled";
-	const built = await input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+	const built = await input.session.renderUserSkillPrompt(loaded, invocation);
 	if (input.isCurrent && !(await input.isCurrent())) return "cancelled";
 	// A drop or failure before admission still resolves this wait: the watcher
 	// reports it separately as a prompt_result.
