@@ -4,6 +4,7 @@
  * and host changes (focus, skip notice, the clock).
  */
 import { expect, test, vi } from "bun:test";
+import * as natives from "@oh-my-pi/pi-natives";
 import { nativeShell } from "../../helpers/native-shell";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { batch, createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
@@ -13,10 +14,12 @@ import { sliceCells } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import * as prediction from "../../../src/predict/client";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
 import { figureWorkSettled } from "../../../src/ui/transcript/figures";
+import { keyEvent } from "../../helpers/input-harness";
 import { corpusSuite, type Driver, type Mounted, settle } from "../setup/harness";
 
 interface FormInputs {
@@ -130,6 +133,93 @@ function repeatUntil(act: () => void, done: () => boolean, max = 60): number {
 	for (; runs < max && !done(); runs++) act();
 	return runs;
 }
+
+test("Tab accepts a shown answer completion before leaving the field", async () => {
+	const complete = vi.fn(async (_before: string, prefix: string) => (prefix === "cro" ? "ss" : null));
+	const backend = vi.spyOn(prediction, "textPredictionBackend").mockReturnValue({ complete, feedback: () => {} });
+	const onSubmit = vi.fn();
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form><input name="subject"><input type="password" name="secret"></form>`),
+		{ onSubmit, onCancel: () => {} },
+	);
+	const dispose = createRoot(dispose => {
+		HtmlFormDialog({ model, autocomplete: "auto" });
+		return dispose;
+	});
+	try {
+		for (const ch of "cro") model.key(keyEvent(ch));
+		model.ghost({ kind: "text", field: 0 });
+		await settle();
+		expect(model.ghost({ kind: "text", field: 0 })).toBe("ss");
+		expect(model.data().subject).toBe("cro");
+		model.key(keyEvent("tab"));
+		expect(model.data().subject).toBe("cross ");
+		for (const ch of "-platform") model.key(keyEvent(ch));
+		model.key(keyEvent("tab"));
+		for (const ch of "private") model.key(keyEvent(ch));
+		await settle();
+		model.key(keyEvent("tab"));
+		model.key(keyEvent("enter"));
+		expect(onSubmit).toHaveBeenCalledWith({ subject: "cross-platform", secret: "private" }, []);
+		expect(complete.mock.calls.some(([, prefix]) => prefix === "privat" || prefix === "private")).toBe(false);
+	} finally {
+		dispose();
+		backend.mockRestore();
+	}
+});
+
+test("autocorrects prose answers and option notes without sending a structured answer to spelling", async () => {
+	const available = vi.spyOn(natives, "macOSSpellCheckerAvailable").mockReturnValue(true);
+	const autocorrect = vi
+		.spyOn(natives, "macOSAutocorrectWord")
+		.mockImplementation(async (line, start, length) =>
+			line.slice(start, start + length) === "recieved" ? "received" : null,
+		);
+	const onSubmit = vi.fn();
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form>
+			<input name="subject"><textarea name="details"></textarea>
+			<label><input type="checkbox" name="extras" value="ci" checked> CI</label>
+			<label><input type="checkbox" name="extras" value="docker"> Docker</label>
+			<input type="password" name="private">
+		</form>`),
+		{ onSubmit, onCancel: () => {} },
+	);
+	const dispose = createRoot(dispose => {
+		HtmlFormDialog({ model, spellingFeatures: { autocorrect: true } });
+		return dispose;
+	});
+	const typeMisspelling = async () => {
+		for (const ch of "recieved") model.key(keyEvent(ch));
+		model.key(keyEvent("space"));
+		await settle();
+	};
+	try {
+		await typeMisspelling();
+		model.key(keyEvent("tab"));
+		await typeMisspelling();
+		model.key(keyEvent("tab"));
+		model.startNote();
+		await typeMisspelling();
+		model.key(keyEvent("enter"));
+		model.key(keyEvent("down"));
+		model.key(keyEvent("down"));
+		await typeMisspelling();
+		model.key(keyEvent("tab"));
+		await typeMisspelling();
+		model.key(keyEvent("tab"));
+		model.key(keyEvent("enter"));
+		expect(onSubmit).toHaveBeenCalledWith(
+			{ subject: "received ", details: "received ", extras: ["ci", "received"], private: "recieved " },
+			[expect.objectContaining({ name: "extras", value: "ci", text: "received" })],
+		);
+		expect(autocorrect).toHaveBeenCalledTimes(4);
+	} finally {
+		dispose();
+		autocorrect.mockRestore();
+		available.mockRestore();
+	}
+});
 
 /** The dialog's terminal rows at `width` (dark theme). */
 function rows(html: string, width: number): string[] {
