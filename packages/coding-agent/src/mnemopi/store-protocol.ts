@@ -81,8 +81,8 @@ export type MnemopiBankProtocol = {
 	getStats: RpcMethod<[], MemoryFacadeStats>;
 	retentionCursorRows: RpcMethod<[sessionId: string], MnemopiRetentionCursorRow[]>;
 	setBusyTimeout: RpcMethod<[timeoutMs: number], void>;
-	/** Consolidates this session's eligible working memory, or every session's with `allSessions`. */
-	sleep: RpcMethod<[allSessions: boolean], void>;
+	/** Consolidates eligible working memory, with optional cross-session scope and LLM summaries. */
+	sleep: RpcMethod<[allSessions: boolean, useLlm: boolean], void>;
 	flushExtractions: RpcMethod<[], void>;
 	close: RpcMethod<[], void>;
 };
