@@ -252,3 +252,6 @@ export function createTextAssist(options: TextAssistOptions) {
 
 	return { ghost, decor, handleKey, edit, suggestions, choose };
 }
+
+/** The assist {@link createTextAssist} returns. */
+export type TextAssist = ReturnType<typeof createTextAssist>;
