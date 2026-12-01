@@ -521,12 +521,8 @@ export class SessionTools {
 	#capturedPromptDigest: string | undefined;
 	/** Base-prompt digest each primary reply with provider output was produced under. */
 	readonly #replyPromptDigests = new WeakMap<AgentMessage, string>();
-	/**
-	 * Newest digest found in a branch view and how much of it was scanned. The
-	 * session manager's memoized view only grows in place, so a later read of
-	 * the same array scans just the appended entries.
-	 */
-	#recordedDigestScan: { branch: readonly SessionEntry[]; scanned: number; digest: string | undefined } | undefined;
+	/** Newest recorded digest as of `leaf`, valid while the branch revision stays `revision` (appends only). */
+	#recordedDigestScan: { revision: number; leaf: string | null; digest: string | undefined } | undefined;
 	/** {@link currentPromptDigest} for the base prompt array it hashed. */
 	#currentPromptDigest: { base: readonly string[]; digest: string } | undefined;
 	/**
@@ -2040,25 +2036,21 @@ export class SessionTools {
 
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
 	recordedPromptDigest(): string | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		const scan = this.#recordedDigestScan;
-		if (scan?.branch === branch) {
-			for (let index = scan.scanned; index < branch.length; index++) {
-				const digest = promptDigestOfEntry(branch[index]);
-				if (digest !== null) scan.digest = digest;
-			}
-			scan.scanned = branch.length;
-			return scan.digest;
-		}
-		let digest: string | undefined;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const found = promptDigestOfEntry(branch[index]);
-			if (found !== null) {
-				digest = found;
-				break;
-			}
-		}
-		this.#recordedDigestScan = { branch, scanned: branch.length, digest };
+		// Metadata-only leaf-to-root walk: a materialized branch view would pin
+		// every pre-compaction entry of a long session. While only appends
+		// happened since the last call, it stops at the leaf that call saw.
+		const sessionManager = this.#host.sessionManager;
+		const revision = sessionManager.getBranchRevision();
+		const leaf = sessionManager.getLeafId();
+		const scan = this.#recordedDigestScan?.revision === revision ? this.#recordedDigestScan : undefined;
+		if (scan?.leaf === leaf) return scan.digest;
+		const entry = sessionManager.findLastBranchEntry(
+			metadata => metadata.type === "custom" && metadata.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE,
+			undefined,
+			scan?.leaf ?? undefined,
+		);
+		const digest = entry ? (promptDigestOfEntry(entry) ?? undefined) : scan?.digest;
+		this.#recordedDigestScan = { revision, leaf, digest };
 		return digest;
 	}
 
