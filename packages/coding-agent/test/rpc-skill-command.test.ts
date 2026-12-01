@@ -47,7 +47,7 @@ function skillSession(
 ): RpcSkillCommandSession {
 	return {
 		buildUserSkillPrompt: buildSkillPromptMessage,
-		renderUserSkillPrompt: async (skill, input, body) => renderSkillPromptMessage(skill, input, body),
+		renderUserSkillPrompt: async (loaded, input) => renderSkillPromptMessage(loaded, input),
 		skillsSettings: { enableSkillCommands: true },
 		skills,
 		promptCustomMessage,
@@ -202,10 +202,10 @@ describe("dispatchRpcSkillPrompt", () => {
 		const rendering = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const render = session.renderUserSkillPrompt;
-		session.renderUserSkillPrompt = async (skill, input, body) => {
+		session.renderUserSkillPrompt = async (loaded, input) => {
 			rendering.resolve();
 			await release.promise;
-			return render(skill, input, body);
+			return render(loaded, input);
 		};
 		let current = true;
 		const response = dispatch(session, { isCurrent: () => current });

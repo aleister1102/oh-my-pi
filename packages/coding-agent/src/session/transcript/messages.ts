@@ -77,6 +77,13 @@ export interface BackgroundTanDispatchDetails {
 	sessionFile: string;
 }
 
+/** One skill loaded by a user-invoked skill prompt: its registered name, the SKILL.md file read, and its body line count. */
+export interface SkillPromptSkill {
+	name: string;
+	path: string;
+	lineCount: number;
+}
+
 /**
  * Details on the rows a finished `/tan` leaves in its owner's session: a
  * breadcrumb the user sees (kept out of context) and a hidden record that
@@ -108,6 +115,10 @@ export interface SkillPromptDetails {
 	/** The skill actually entered the steering queue; delivery mode alone does not set this. */
 	steering?: true;
 	lineCount: number;
+	/** Every skill this prompt loaded, in draft order. Absent on sessions
+	 *  recorded before multi-skill prompts; consumers fall back to
+	 *  `name`/`path`/`lineCount`. */
+	skills?: SkillPromptSkill[];
 	/** Internal: compact label shown for a queued custom message. Optional —
 	 *  non-streaming skill prompts never set it. Stripped from persisted
 	 *  `details` by `SessionManager.appendCustomMessageEntry` via the

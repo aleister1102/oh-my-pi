@@ -108,7 +108,7 @@ describe("skill:// resolution honors skills.customDirectories (#7190)", () => {
 			'process.stdout.write("helper from plugin-b");',
 		);
 		setActiveSkills(skills);
-		expect((await buildSkillPromptMessage(router, { args: "" })).message).toContain(
+		expect((await buildSkillPromptMessage([router], { args: "" })).message).toContain(
 			`[Skill directory: ${router.baseDir}]`,
 		);
 		const read = reader(router.baseDir);

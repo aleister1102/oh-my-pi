@@ -13,10 +13,11 @@
  * Terminal look: `omp.skill` (`src/ui/styles/messages/skill.ts`).
  */
 import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
-import type { RichTextAtom } from "@oh-my-pi/pi-wire";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToMarkdownView, richTextToSpans } from "../../../atoms";
-import { buildAtomHovercard } from "../atom-hovercard";
+import { splitSkillDraft } from "../../../extensibility/skills";
 import { skillPromptModelRichText, type SkillPromptDetails } from "../../../session/messages";
+import { buildAtomHovercard } from "../atom-hovercard";
 import { cardExpansion } from "../expansion";
 import { attachmentLinks } from "../image-links";
 import { providerTextView } from "../provider-text";
@@ -39,32 +40,50 @@ function promptText(content: SkillMessageProps["content"]): string {
 /** A skill invocation. */
 export function SkillMessage(props: SkillMessageProps): JSXNode {
 	const details = props.details;
-	const name = details?.name?.trim() || "unknown";
-	const token = `/skill:${name}`;
+	const loaded = details?.skills?.length
+		? details.skills
+		: [{ name: details?.name?.trim() || "unknown", path: details?.path, lineCount: details?.lineCount }];
+	const byName = new Map(loaded.map(skill => [skill.name, skill]));
+	const token = `/skill:${loaded[0]!.name}`;
 	const prompt = details?.prompt ?? (details?.args ? `${token} ${details.args}` : token);
-	const skill: RichTextAtom = { type: "skill", name, path: details?.path };
-	// Legacy drafts stored the selector as text. Resolve only the skill the dispatcher actually invoked.
-	const richText =
-		details?.richText ??
-		legacyTextToRichText(prompt, { skillPath: candidate => (candidate === name ? details?.path : undefined) });
-	const prefix = richText[0];
-	const startIndex = typeof prefix === "string" && /^\s*$/.test(prefix) ? 1 : 0;
-	const first = richText[startIndex];
-	const leading = typeof first === "object" && first.type === "skill" && first.name === name;
-	const rest = leading ? richText.slice(startIndex + 1) : undefined;
+	// Legacy rows stored selectors as text. Resolve only the skills the dispatcher loaded.
+	let richText = details?.richText;
+	if (richText === undefined) {
+		const legacy = legacyTextToRichText(prompt);
+		richText =
+			splitSkillDraft(legacy, name => {
+				const skill = byName.get(name);
+				return skill && (skill.path || true);
+			})?.richText ?? legacy;
+	}
+	const leadingSkills = new Set<string>();
+	let draftStart = 0;
+	for (const [index, part] of richText.entries()) {
+		if (typeof part === "string" && part.trim() === "") continue;
+		if (typeof part === "string" || part.type !== "skill" || !byName.has(part.name) || leadingSkills.has(part.name)) {
+			break;
+		}
+		leadingSkills.add(part.name);
+		draftStart = index + 1;
+	}
+	const leading = leadingSkills.size > 0;
+	const rest = leading ? richText.slice(draftStart) : undefined;
+	const headerSkills = leading ? [...leadingSkills].map(name => byName.get(name)!) : loaded;
 	if (rest) {
 		const start = rest[0];
 		const end = rest[rest.length - 1];
 		if (typeof start === "string") rest[0] = rest.length === 1 ? start.trim() : start.trimStart();
 		if (rest.length > 1 && typeof end === "string") rest[rest.length - 1] = end.trimEnd();
 	}
-	const head = richTextToSpans(skill);
-	const label = head[0]?.t;
-	const lines =
-		typeof details?.lineCount === "number"
-			? `${details.lineCount} ${details.lineCount === 1 ? "line" : "lines"}`
-			: undefined;
-	if (lines) head.push({ t: `  ${lines}`, s: "muted" });
+	const head: TspSpan[] = [];
+	const header = headerSkills.map(({ name, path, lineCount }) => {
+		const span = richTextToSpans({ type: "skill", name, path })[0]!;
+		const lines = lineCount === undefined ? undefined : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
+		if (head.length > 0) head.push({ t: "  " });
+		head.push(span);
+		if (lines) head.push({ t: `  ${lines}`, s: "muted" });
+		return { label: span.t, path, lines };
+	});
 	const promptSource = promptText(props.content);
 	const modelBody = skillPromptModelRichText(promptSource, details);
 	const promptView = modelBody === undefined ? providerTextView(promptSource) : richTextToMarkdownView(modelBody);
@@ -85,9 +104,7 @@ export function SkillMessage(props: SkillMessageProps): JSXNode {
 			tone="user"
 			head={head}
 			term={() => ({
-				label,
-				...(details?.path ? { path: details.path } : {}),
-				lines,
+				header,
 				leading,
 				draft: display.text,
 				chips: display.termChips,
