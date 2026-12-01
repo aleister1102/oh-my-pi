@@ -1108,7 +1108,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * session-scoped `sleep` covers rows written by every prior session. Cheap
 	 * when nothing is old enough — `sleep` short-circuits to a no-op with no
 	 * eligible rows — and failures are logged, never thrown, so a consolidation
-	 * error cannot make the backend inert.
+	 * error cannot make the backend inert. Startup stays deterministic: it must
+	 * finish before the first write, so it never waits on the configured LLM.
 	 */
 	promoteEligibleWorkingMemory(): void {
 		if (this.aliasOf) return;
@@ -1166,9 +1167,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			await memory.flushExtractions();
 			if (options.sleep === false) continue;
 			if (options.full) {
-				memory.sleepAllSessions(false);
+				await memory.sleepAllSessionsAsync(false);
 			} else {
-				memory.sleep(false);
+				await memory.sleepAsync(false);
 			}
 		}
 	}
