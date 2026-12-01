@@ -216,10 +216,14 @@ function makeSession(
 		sessionManager: {
 			getCwd: () => process.cwd(),
 			getEntries: () => messages,
-			getEntriesView: () => messages,
+			getEntryCount: () => messages.length,
+			getEntryRange: (from: number, to: number) => messages.slice(from, to),
+			iterateEntries: () => [].values(),
+			iterateBranchMetadata: () => [],
 			getLeafId: () => null,
 			getSessionId: () => "fixture",
 			bodyRevision: 0,
+			branchNavigationRevision: 0,
 			getConversationTip: () => undefined,
 		},
 	};
@@ -1247,7 +1251,8 @@ describe("a focused subagent's shared context", () => {
 			tools: ["read"],
 			context: "HARDEN_THE_TOKENIZER before the release.",
 		};
-		worker.session.sessionManager.getEntries = () => [init];
+		worker.session.sessionManager.iterateEntries = type =>
+			(type === undefined || type === "session_init" ? [init] : []).values();
 		const { ctx, focus } = createFixture(undefined, worker);
 		await ctx.renderInitialMessages();
 		expect(rendered(ctx)).not.toContain("shared context");

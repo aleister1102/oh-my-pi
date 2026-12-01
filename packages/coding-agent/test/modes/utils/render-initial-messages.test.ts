@@ -312,9 +312,7 @@ describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 	])("replay convergence $name", async ({ lengthAt, passes }) => {
 		const harness = makeRenderCtx(transcriptWith());
 		let call = 0;
-		spyOn(harness.ctx.viewSession.sessionManager, "getEntries").mockImplementation(
-			() => Array.from({ length: lengthAt(call++) }, () => ({ type: "message" })) as never,
-		);
+		spyOn(harness.ctx.viewSession.sessionManager, "getEntryCount").mockImplementation(() => lengthAt(call++));
 		await harness.helpers.renderInitialMessages();
 		expect(harness.transcriptSpy).toHaveBeenCalledTimes(passes);
 		expect(harness.ctx.initialChatRendered).toBeTrue();
