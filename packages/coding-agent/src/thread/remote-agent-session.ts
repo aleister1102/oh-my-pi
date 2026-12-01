@@ -368,6 +368,9 @@ export class RemoteAgentSession implements AgentViewSession {
 			getForkBaseline: () => this.#state.forkBaseline,
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
+			getEntryCount: () => this.#entries.length,
+			iterateEntries: type =>
+				(type === undefined ? this.#entries : this.#entries.filter(entry => entry.type === type)).values(),
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
