@@ -78,8 +78,11 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	setBusyTimeout: (bank, timeoutMs) => {
 		bank.beam.db.exec(`PRAGMA busy_timeout=${Math.max(1, Math.floor(timeoutMs))}`);
 	},
-	sleep: (bank, allSessions) => {
-		if (allSessions) bank.sleepAllSessions(false);
+	sleep: async (bank, allSessions, useLlm) => {
+		if (useLlm) {
+			if (allSessions) await bank.sleepAllSessionsAsync(false);
+			else await bank.sleepAsync(false);
+		} else if (allSessions) bank.sleepAllSessions(false);
 		else bank.sleep(false);
 	},
 	flushExtractions: bank => bank.flushExtractions(),
