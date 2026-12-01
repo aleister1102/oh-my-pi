@@ -1,8 +1,11 @@
-{{body}}
+{% for skill in skills %}
+{{skill.body}}
 
 ---
 
-Skill: {{filePath}}
+Skill: {{skill.filePath}}
+
+{% endfor %}
 {% if userArgs %}
 User: {{userArgs}}
 {% endif %}

@@ -321,7 +321,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 			const session = await startSession();
 			const skill = skillEntry(session);
 			installPluginVersion("2.0.0", retained ? undefined : "1.0.0");
-			const built = await session.buildUserSkillPrompt(skill, { args: "" });
+			const built = await session.buildUserSkillPrompt([skill], { args: "" });
 			expect(built.message).toContain("Body of version 2.0.0.");
 			expect(built.details.path.startsWith(pluginDir("2.0.0"))).toBe(true);
 		},
@@ -335,7 +335,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		writePluginVersion("2.0.0", "renamed-skill");
 		writeRegistry(userRegistryPath(), "2.0.0");
 
-		await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
+		await expect(session.buildUserSkillPrompt([skill], { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
 		expect(await readText(session)).toContain(`Unknown skill: ${SKILL}`);
 	});
 
@@ -353,7 +353,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 				removeSyncWithRetries(pluginDir("1.0.0"));
 				expect(await readText(session)).toContain(`Unknown skill: ${SKILL}`);
 			}
-			await expect(session.buildUserSkillPrompt(skill, { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
+			await expect(session.buildUserSkillPrompt([skill], { args: "" })).rejects.toThrow(`Unknown skill: ${SKILL}`);
 			expect(skillEntry(session)?.filePath.startsWith(otherPluginDir())).toBe(true);
 			if (retained) await expect(resolve()).rejects.toThrow(`Unknown skill: ${SKILL}`);
 		},
@@ -377,7 +377,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		}
 		// The rediscovery gave the other plugin's skill the bare name; the upgraded one is namespaced.
 		expect(session.skills.find(entry => entry.name === SKILL)?.filePath.startsWith(otherPluginDir())).toBe(true);
-		const built = await session.buildUserSkillPrompt(skill, { args: "" });
+		const built = await session.buildUserSkillPrompt([skill], { args: "" });
 		expect(built.message).toContain("Body of version 2.0.0.");
 		// A fixed list re-points the entry under the name it already lists, so later reads by that name keep working.
 		for (let attempt = 0; attempt < 2; attempt++) {
@@ -399,7 +399,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		writeRegistry(userRegistryPath(), "2.0.0");
 		removeSyncWithRetries(pluginDir("1.0.0"));
 
-		const built = await session.buildUserSkillPrompt(skill, { args: "" });
+		const built = await session.buildUserSkillPrompt([skill], { args: "" });
 		expect(built.message).toContain("Body of the moved skill.");
 	});
 
@@ -569,7 +569,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		expect(await readText(session)).toContain("Body of version 2.0.0.");
 		installPluginVersion("3.0.0", "2.0.0");
 
-		const built = await session.buildUserSkillPrompt(original, { args: "" });
+		const built = await session.buildUserSkillPrompt([original], { args: "" });
 		expect(built.message).toContain("Body of version 3.0.0.");
 		expect(built.details.path.startsWith(pluginDir("3.0.0"))).toBe(true);
 	});

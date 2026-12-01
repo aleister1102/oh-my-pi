@@ -58,10 +58,13 @@ it("injects all autoloaded skills silently and in order before the task prompt",
 		return true;
 	});
 	const skills = [skillAt("/skills", "alpha"), skillAt("/skills", "beta")];
-	vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
-		message: `Content of ${skill.name}`,
-		details: { name: skill.name, path: skill.filePath, lineCount: 1 },
-	}));
+	vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async ([skill]) => {
+		if (!skill) throw new Error("Expected an autoload skill");
+		return {
+			message: `Content of ${skill.name}`,
+			details: { name: skill.name, path: skill.filePath, lineCount: 1 },
+		};
+	});
 
 	await loadSkills(skills);
 
