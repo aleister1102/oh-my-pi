@@ -137,6 +137,34 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		expect(stream).toMatchObject({ entries: [], titleSlot: undefined, malformedRecords: 0 });
 	});
 
+	it("matches parseSessionContent on pretty-printed records spanning thousands of lines", async () => {
+		// Multi-line records take the gallop/bisect path; it must settle on the same newline the
+		// line-by-line scan would, including a value followed by junk on its last line.
+		const pretty = (id: string, parentId: string, lines: number) =>
+			JSON.stringify(
+				{
+					...JSON.parse(msg(id, parentId, "pretty")),
+					details: Array.from({ length: lines }, (_, i) => `line ${i}`),
+				},
+				null,
+				2,
+			);
+		const content = [
+			JSON.stringify(HEADER),
+			pretty("p1", "s1", 20_000),
+			msg("m1", "p1", "between"),
+			`${pretty("p2", "m1", 3)} trailing junk`,
+			pretty("p3", "p2", 5_000),
+			"",
+		].join("\n");
+		const file = writeTemp(content);
+
+		const stream = await sessionLoader.loadEntriesFromFileStream(file);
+		expect(stream).toEqual(sessionLoader.parseSessionContent(content));
+		expect(ids(stream.entries)).toEqual(["s1", "p1", "m1", "p2", "p3"]);
+		expect(stream.malformedRecords).toBe(1);
+	});
+
 	it("keeps only the first JSON value of a physical line that holds two values, then resumes on the next line", async () => {
 		const first = msg("p1", "s1", "first");
 		const second = msg("p2", "p1", "second");
