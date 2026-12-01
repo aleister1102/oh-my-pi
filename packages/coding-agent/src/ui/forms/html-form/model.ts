@@ -10,7 +10,7 @@
  * to their answers); other groups show only their folded fields.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { batch, type KeyEvent, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
+import { batch, type KeyEvent, onCleanup, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
 import { columnOf, layoutText, offsetAt, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { applyEdit, applyMaskedEdit } from "../../overlays/panels/common";
@@ -33,6 +33,7 @@ import {
 } from "../../../tools/html-form/data";
 import type { ChoiceField, FormField, HtmlForm, TextField } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
+import { createTextAssist, type TextAssist, type TextAssistFeatures, textEditForKey } from "../../composer/text-assist";
 import { type DialogVim, UndoHistory, VimEditor } from "../../composer/vim-editor";
 import { editLine, type LineState } from "../../overlays/settings/line-edit";
 import type { AskPill } from "../../overlays/panels/ask-dialog";
@@ -170,6 +171,8 @@ export function isDropdown(field: FormField): boolean {
 	return field.kind === "choice" && field.select && !field.multi;
 }
 
+const EMPTY_PROSE: LineState = { text: "", cursor: 0 };
+
 export class HtmlFormModel {
 	readonly form: HtmlForm;
 	readonly questions: Map<FormField, string>;
@@ -219,6 +222,7 @@ export class HtmlFormModel {
 	readonly #vims = new Map<string, VimEditor>();
 	/** The note editor's undo, cleared as each note opens. */
 	#noteHistory: UndoHistory | undefined;
+	#assist?: TextAssist;
 
 	constructor(
 		form: HtmlForm,
@@ -296,6 +300,60 @@ export class HtmlFormModel {
 		return this.#vims.get(boxKey(box));
 	}
 
+	/** Mount assistance only for prose; structured input and password values never reach a provider. */
+	attachTextAssist(features: () => TextAssistFeatures): void {
+		const assist = createTextAssist({
+			value: () => {
+				const box = this.#proseBox();
+				if (!box) return EMPTY_PROSE;
+				if (box.kind === "note") return this.note()?.line ?? EMPTY_PROSE;
+				const answer = this.answer(box.field);
+				return box.kind === "text" ? answer.text : answer.other;
+			},
+			active: () => this.#proseBox() !== undefined,
+			scope: () => {
+				const box = this.#proseBox();
+				if (box?.kind === "note") {
+					const note = this.note();
+					return `note:${note?.field}:${note?.option}`;
+				}
+				return box && boxKey(box);
+			},
+			apply: edit => {
+				const box = this.#proseBox();
+				if (box) this.#applyAssist(box, edit);
+			},
+			features,
+		});
+		this.#assist = assist;
+		onCleanup(() => {
+			if (this.#assist === assist) this.#assist = undefined;
+		});
+	}
+
+	/** The suffix for the active editor, never part of the stored answer. */
+	ghost(box: TextBox): string | undefined {
+		return this.#assistFor(box)?.ghost();
+	}
+
+	/** The box that gets assistance: an open, insert-mode prose box (never a password, email, URL or number field). */
+	#proseBox(): TextBox | undefined {
+		if (this.#done || !this.focused()) return undefined;
+		const box = this.#openBox();
+		if (!box) return undefined;
+		if (box.kind === "text") {
+			const field = this.field(box.field);
+			if (field.kind !== "text" || (!field.multiline && field.type !== "text")) return undefined;
+		}
+		const vim = this.vim(box);
+		return !vim || vim.mode() === "insert" ? box : undefined;
+	}
+
+	#assistFor(box: TextBox): TextAssist | undefined {
+		const current = this.#proseBox();
+		return current && boxKey(current) === boxKey(box) ? this.#assist : undefined;
+	}
+
 	/** The line and caret of `box`. */
 	#line(box: TextBox): LineState {
 		if (box.kind === "note") return untrack(this.note)?.line ?? { text: "", cursor: 0 };
@@ -353,6 +411,12 @@ export class HtmlFormModel {
 	edit(box: TextBox, edit: TextEdit): void {
 		const active = this.#activeBox();
 		if (!active || boxKey(box) !== boxKey(active)) return;
+		const assist = this.#assistFor(box);
+		if (assist) assist.edit(edit, event => this.#applyEdit(box, event));
+		else this.#applyEdit(box, edit);
+	}
+
+	#applyEdit(box: TextBox, edit: TextEdit): void {
 		const field = box.kind === "text" ? this.field(box.field) : undefined;
 		const apply = field?.kind === "text" && field.type === "password" ? applyMaskedEdit : applyEdit;
 		const line = this.#line(box);
@@ -367,6 +431,13 @@ export class HtmlFormModel {
 		}
 	}
 
+	/** A correction or completion from the assist: dropped when it would cut through an image chip. */
+	#applyAssist(box: TextBox, edit: TextEdit): void {
+		const atoms = this.#document(box)?.atoms ?? [];
+		if (atoms.some(({ from, to }) => edit.from < to && edit.to > from)) return;
+		this.#applyEdit(box, edit);
+	}
+
 	/**
 	 * A key typed into `box`: Vim takes it first in Vim mode, else it edits the line.
 	 * False when the key is neither, so an app shortcut passes on.
@@ -376,6 +447,12 @@ export class HtmlFormModel {
 		const line = this.#line(box);
 		const next = editLine(line, key);
 		if (!next) return false;
+		const assist = this.#assistFor(box);
+		const event = assist && textEditForKey(line, next, key);
+		if (assist && event) {
+			assist.edit(event, edit => this.#applyEdit(box, edit));
+			return true;
+		}
 		const document = this.#document(box);
 		if (!document) this.#editBox(box, next);
 		else if (line.text === next.text) this.#editBox(box, { document, cursor: next.cursor });
@@ -814,7 +891,8 @@ export class HtmlFormModel {
 				const notes = new Map(answer.notes);
 				const noteDocuments = new Map(answer.noteDocuments);
 				if (!note.line.text.trim()) notes.delete(note.option);
-				else notes.set(note.option, note.line.text);
+				// Trailing space from a completion or autocorrect stays out of a plain note; atom ranges pin a chip note's text.
+				else notes.set(note.option, note.document?.atoms.length ? note.line.text : note.line.text.trim());
 				if (note.document?.atoms.length) noteDocuments.set(note.option, note.document);
 				else noteDocuments.delete(note.option);
 				return { ...answer, notes, noteDocuments };
@@ -911,6 +989,7 @@ export class HtmlFormModel {
 				vim.handle(key);
 				return true;
 			}
+			if (box && this.#assistFor(box)?.handleKey(key)) return true;
 			if (untrack(this.note)) return this.#noteKey(key);
 			if (untrack(this.dropdown) !== undefined) return this.#dropdownKey(key);
 		}
