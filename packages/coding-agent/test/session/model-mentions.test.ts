@@ -150,7 +150,7 @@ describe("model mentions", () => {
 		{ mode: "when queued with an image", queueOnly: true },
 	])("user-invoked skill arguments authorize model agents $mode", async ({ queueOnly }) => {
 		const { agent, agentSession } = createSession(["Done"]);
-		const built = await agentSession.buildUserSkillPrompt(await createTaggedSkill(), { args: "ask ^b/y to help" });
+		const built = await agentSession.buildUserSkillPrompt([await createTaggedSkill()], { args: "ask ^b/y to help" });
 		const image = { type: "image" as const, mimeType: "image/png", data: "aGVsbG8=" };
 		const content = queueOnly ? [{ type: "text" as const, text: built.message }, image] : built.message;
 		await agentSession.promptCustomMessage(

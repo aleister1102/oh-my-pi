@@ -95,8 +95,10 @@ export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?
 
 /** Return true when `text` invokes a registered `/skill:<name>` command. */
 export function isKnownSkillCommand(ctx: SkillCommandHost, text: string, richText?: readonly RichTextPart[]): boolean {
-	const parsed = parseSkillInvocation(text, richText);
-	return parsed !== undefined && ctx.skillCommands.has(getSkillSlashCommandName({ name: parsed.name }));
+	return (
+		parseSkillInvocation(text, richText, name => ctx.skillCommands.has(getSkillSlashCommandName({ name }))) !==
+		undefined
+	);
 }
 
 /**
@@ -113,10 +115,12 @@ export async function buildSkillCommandPrompt(
 	context?: string,
 	richText?: readonly RichTextPart[],
 ): Promise<BuiltSkillCommandPrompt | undefined> {
-	const parsed = parseSkillInvocation(text, richText ?? [text]);
+	const parsed = parseSkillInvocation(text, richText ?? [text], name =>
+		ctx.skillCommands.has(getSkillSlashCommandName({ name })),
+	);
 	if (!parsed) return undefined;
-	const skill = ctx.skillCommands.get(getSkillSlashCommandName({ name: parsed.name }));
-	if (!skill) return undefined;
+	const skills = parsed.names.flatMap(name => ctx.skillCommands.get(getSkillSlashCommandName({ name })) ?? []);
+	if (skills.length === 0) return undefined;
 
 	const prefix = context?.trim();
 	const input = prefix
@@ -128,7 +132,7 @@ export async function buildSkillCommandPrompt(
 				}),
 			}
 		: parsed;
-	const built = await ctx.session.buildUserSkillPrompt(skill, input);
+	const built = await ctx.session.buildUserSkillPrompt(skills, input);
 	const message = createSkillPromptMessage(built, images);
 	return {
 		message,
