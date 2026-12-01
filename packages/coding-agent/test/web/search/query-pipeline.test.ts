@@ -10,7 +10,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { runSearchQuery, type SearchQueryParams } from "@oh-my-pi/pi-coding-agent/web/search";
+import { runSearchQuery, type SearchQueryParams, WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import {
@@ -60,12 +60,21 @@ async function roleChain(role: provider.SearchProvider, others: provider.SearchP
 	openAuthStorages.push(authStorage);
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: config });
 	const known = [role, ...others];
-	vi.spyOn(provider, "getSearchProvider").mockImplementation(async requested => {
+	const getProvider = vi.spyOn(provider, "getSearchProvider").mockImplementation(async requested => {
 		const match = known.find(candidate => candidate.id === requested);
 		if (!match) throw new Error(`Unexpected provider: ${requested}`);
 		return match;
 	});
-	return { authStorage, modelRegistry };
+	return {
+		authStorage,
+		modelRegistry,
+		getProvider,
+		cwd: process.cwd(),
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		settings: config,
+	};
 }
 
 describe("web search directive pipeline", () => {
@@ -165,7 +174,7 @@ describe("web search directive pipeline", () => {
 		expect(second.content[0]?.text).toContain("rate-limited (429)");
 	});
 
-	it("uses a request model override instead of modelRoles.web", async () => {
+	it.each(["query", "tool"] as const)("uses the explicit model through %s", async mode => {
 		const byModel = (id: SearchProviderId, available = true) =>
 			fake(
 				id,
@@ -173,8 +182,21 @@ describe("web search directive pipeline", () => {
 				available,
 			);
 		const context = await roleChain(byModel("jina"), [byModel("exa", false)]);
-		const result = await runSearchQuery({ query: "override", model: "web/exa" }, context);
-		expect(result.details.response.provider).toBe("exa");
-		expect(result.details.response.sources[0]?.title).toBe("exa");
+		const params = { query: "override", model: "web/exa" };
+		const result =
+			mode === "query"
+				? await runSearchQuery(params, context)
+				: await new WebSearchTool(context).execute("override", params);
+
+		expect(result.details?.response.provider).toBe("exa");
+		expect(result.details?.response.sources[0]?.title).toBe("exa");
+	});
+
+	it("reports an unmatched tool selector before provider execution", async () => {
+		const context = await roleChain(answering("brave"));
+		const tool = new WebSearchTool(context);
+		const result = await tool.execute("unmatched", { query: "test", model: "web/missing-fixture-engine" });
+		expect(result.details?.error).toContain('No web search model matches selector "web/missing-fixture-engine"');
+		expect(context.getProvider).toHaveBeenCalledTimes(0);
 	});
 });
