@@ -8,7 +8,7 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerBase64Blob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -19,17 +19,29 @@ export interface ImagePart {
 	readonly mimeType: string;
 }
 
-const blobIds = new Map<string, string>();
+/** The message part that owns a base64 payload; ids and sizes are remembered per part and die with it. */
+export interface ImageOwner {
+	readonly data: string;
+	readonly mimeType?: string;
+}
 
-/** The blob id of a base64 payload (registered once). */
-export function imageBlob(image: ImagePart): string {
-	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
-	let id = blobIds.get(cacheKey);
-	if (id === undefined) {
-		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-		blobIds.set(cacheKey, id);
+const imageSizes = new WeakMap<ImageOwner, { readonly w: number; readonly h: number } | null>();
+
+/** The blob id of a base64 payload (decoded and hashed once per owner). */
+export function imageBlob(image: ImageOwner): string {
+	return registerBase64Blob(image, image.mimeType ?? "image/png");
+}
+
+/** Pixel size of the image's header, read once per owner. */
+export function imageDimensions(image: ImageOwner): { readonly w: number; readonly h: number } | undefined {
+	let size = imageSizes.get(image);
+	if (size === undefined) {
+		const bytes = getBlob(imageBlob(image))?.bytes;
+		const dims = bytes ? readImageHeaderDimensions(bytes) : undefined;
+		size = dims ? { w: dims.width, h: dims.height } : null;
+		imageSizes.set(image, size);
 	}
-	return id;
+	return size ?? undefined;
 }
 
 /** Props that let a terminal open `filePath` from the image (a click zooms; the menu opens the file). */
@@ -131,13 +143,13 @@ export function ImageNode(props: {
 	/** Terminal-only look facts. */
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
-	const size = readImageHeaderDimensions(Buffer.from(props.image.data, "base64"));
+	const size = imageDimensions(props.image);
 	return (
 		<image
 			key={props.nodeKey}
 			blob={imageBlob(props.image)}
-			w={size?.width}
-			h={size?.height}
+			w={size?.w}
+			h={size?.h}
 			alt={props.alt}
 			title={props.title}
 			href={() => openableImage(read(props.path)).href}

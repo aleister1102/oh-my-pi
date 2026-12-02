@@ -13,7 +13,6 @@
  */
 import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { type ReadToolDetails, readSelectorRangeStart, splitPathAndSel } from "../../tools/details/read";
@@ -28,8 +27,13 @@ import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolV
 import { resultText } from "./default";
 import { fileHref, pendingLinkPath } from "./file-common";
 import { READ_IMAGE_ROLE } from "../transcript/image-links";
-import { InlineMedia, inlineImageTerm } from "../transcript/messages/image";
-import { imageSize } from "../transcript/tool-block";
+import {
+	type ImageOwner,
+	imageBlob,
+	imageDimensions,
+	InlineMedia,
+	inlineImageTerm,
+} from "../transcript/messages/image";
 import { isReadableUrlPath, readUrlPresenter } from "./read-url";
 import { registerToolPresenter } from "./registry";
 import { StatsFoot } from "./search-common";
@@ -287,12 +291,11 @@ function readActivity(args: ReadArgs): ToolActivity {
 }
 
 /** The `image` node of a read image (decoded only when no native media node shows it). */
-function readPicture(image: { readonly data: string; readonly mimeType: string }, alt: string): JSXNode {
-	const bytes = Buffer.from(image.data, "base64");
-	const size = imageSize(bytes);
+function readPicture(image: ImageOwner, alt: string): JSXNode {
+	const size = imageDimensions(image);
 	return (
 		<image
-			blob={registerBlob(bytes, image.mimeType)}
+			blob={imageBlob(image)}
 			alt={alt}
 			w={size?.w}
 			h={size?.h}

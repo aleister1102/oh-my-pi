@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Images that come from messages now keep at most 32 MiB of decoded bytes and are decoded again on demand, so sessions with many images use less memory.
+
 ### Fixed
 
 - Fixed closing the terminal producing a spurious "Cleanup callback failed: setRawMode failed" error on exit ([#21755](https://github.com/can1357/oh-my-pi/issues/21755), [#21774](https://github.com/can1357/oh-my-pi/pull/21774) by [@koeria](https://github.com/koeria))
