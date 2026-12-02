@@ -99,7 +99,7 @@ import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-lim
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
+import { clearParseCache, EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
 import {
 	$env,
 	escapeXmlText,
@@ -470,6 +470,7 @@ import {
 	type ToolExecutionStartData,
 } from "./exit-diagnostics";
 import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
+import { IdleMemoryRelease } from "./idle-memory-release";
 import { IrcBridge, type IrcBridgeHost } from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
@@ -1279,6 +1280,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#retainedMemoryReleases: Array<() => void> = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
 	#idleMaintenance: IdleMaintenance | undefined;
+	/** Trims JS memory after a long idle stretch; main sessions only. */
+	#idleMemoryRelease: IdleMemoryRelease | undefined;
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
@@ -3285,6 +3288,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#agentId = config.agentId;
 		this.#agentRegistry = config.agentRegistry;
 		this.#agentKind = config.agentKind ?? "main";
+		if (this.#agentKind === "main") {
+			this.#idleMemoryRelease = new IdleMemoryRelease({
+				isBusy: () => this.#isBusyForMemoryRelease(),
+				release: () => {
+					// Cached trees are the largest native holding; a later block query reparses on demand.
+					clearParseCache();
+					Bun.shrink();
+				},
+			});
+			this.#disposers.push(() => this.#idleMemoryRelease?.dispose());
+			// A session that is only read (resumed, or never prompted) never reaches `agent_end`.
+			this.#idleMemoryRelease.arm();
+		}
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
@@ -4402,6 +4418,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#runActive;
 	}
 
+	/** Whether the session owns a turn or work that can still produce output, so memory must not be trimmed yet. */
+	#isBusyForMemoryRelease(): boolean {
+		if (this.isStreaming || this.#runActive || this.hasPendingWake) return true;
+		const agentId = this.#agentId;
+		if (this.#asyncJobManager?.getRunningJobs(agentId ? { ownerId: agentId } : undefined).length) return true;
+		const registry = this.#agentRegistry;
+		if (!registry || !agentId) return false;
+		return registry.list().some(ref => ref.parentId === agentId && registry.isRunning(ref));
+	}
+
 	/**
 	 * Wait until no run is active: the open run ended (or a transition abandoned it)
 	 * and no follow-up started another. Resolves at once when none is, and on dispose.
@@ -5071,6 +5097,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 			}
 		}
+		if (event.type === "agent_start") this.#idleMemoryRelease?.cancel();
+		else if (event.type === "agent_end") this.#idleMemoryRelease?.arm();
+		else if (event.type === "message_start" && isUserAuthoredMessage(event.message))
+			this.#idleMemoryRelease?.cancel();
 		if (event.type !== "agent_end") {
 			const processing = this.#processAgentEvent(event);
 			if ((event.type === "message_start" || event.type === "message_end") && isAdvisorCard(event.message)) {
