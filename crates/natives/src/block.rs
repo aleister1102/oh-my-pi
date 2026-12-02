@@ -99,14 +99,24 @@ pub struct BlockParseOptions {
 /// [`enclosing_block_boundaries`], [`block_range_at`] and [`node_chain_at`]
 /// are synchronous and parse on the JS thread when their source is not
 /// cached; awaiting this first makes that parse a cache hit. Resolves without
-/// parsing when the language is unrecognized or the source is over 2 MiB,
-/// where a typical tree would not fit the cache's memory budget.
+/// parsing when the language is unrecognized or the source is over the cache's
+/// per-entry limit (about 768 KiB), where a typical tree would not fit its
+/// memory budget.
 #[napi]
 pub fn warm_block_parse(options: BlockParseOptions) -> task::Promise<()> {
 	task::blocking("block.warm_parse", (), move |_| {
 		omp_ast::block::warm_parse(&options.code, options.lang.as_deref(), options.path.as_deref())
 			.map_err(|error| Error::from_reason(error.to_string()))
 	})
+}
+
+/// Drop every tree held by the shared parse cache.
+///
+/// Later block queries reparse on demand, so this only trades a one-off parse
+/// for the memory the trees held; the host calls it once a session sits idle.
+#[napi]
+pub fn clear_parse_cache() {
+	omp_ast::parse_cache::clear_parse_cache();
 }
 
 #[napi(object)]
