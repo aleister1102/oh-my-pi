@@ -42,12 +42,10 @@ import {
 	type TspToolProps,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
-import { readImageHeaderDimensions } from "../../utils/image-resize";
 import { readMediaPath } from "../../session/transcript/tool-execution";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
@@ -61,7 +59,7 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { imageBlob, inlineImageTerm } from "./messages/image";
+import { type ImageOwner, imageBlob, imageDimensions, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
@@ -729,14 +727,8 @@ function withImagesAsText(result: ToolCallResult): ToolCallResult {
 /** `[Image: [image/png] 1x1]`. */
 export function imagePlaceholder(block: { readonly data?: string; readonly mimeType?: string }): string {
 	const mime = block.mimeType ?? "image";
-	const size = block.data ? imageSize(Buffer.from(block.data, "base64")) : undefined;
+	const size = isImagePayload(block) && block.data ? imageDimensions(block) : undefined;
 	return `[Image: [${mime}]${size ? ` ${size.w}x${size.h}` : ""}]`;
-}
-
-/** Pixel size of decoded PNG/JPEG/GIF/WebP bytes, when the header says. */
-export function imageSize(bytes: Uint8Array): { w: number; h: number } | undefined {
-	const size = readImageHeaderDimensions(bytes);
-	return size ? { w: size.width, h: size.height } : undefined;
 }
 
 /** Call view then result view: the result's head facts win; bodies stack. */
@@ -832,10 +824,13 @@ export interface ImagePlaceholderLink {
 	readonly source?: string;
 }
 
-/** A result image the transcript shows. */
-interface ResultImage {
-	readonly data: string;
-	readonly mimeType?: string;
+/** A result image the transcript shows: the very part that holds the base64, so per-part memos hold. */
+type ResultImage = ImageOwner;
+
+function isImagePayload(value: unknown): value is ImageOwner {
+	if (typeof value !== "object" || value === null || !("data" in value) || typeof value.data !== "string")
+		return false;
+	return !("mimeType" in value) || value.mimeType === undefined || typeof value.mimeType === "string";
 }
 
 /**
@@ -846,16 +841,13 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 	if (!result) return [];
 	const images: ResultImage[] = [];
 	for (const block of result.content) {
-		if (block.type === "image" && block.data) images.push({ data: block.data, mimeType: block.mimeType });
+		if (block.type === "image" && isImagePayload(block) && block.data) images.push(block);
 	}
 	const details = result.details;
 	if (typeof details !== "object" || details === null || !("images" in details) || !Array.isArray(details.images))
 		return images;
 	for (const image of details.images as unknown[]) {
-		if (typeof image !== "object" || image === null || !("data" in image)) continue;
-		if (typeof image.data !== "string" || !image.data) continue;
-		const mimeType = "mimeType" in image && typeof image.mimeType === "string" ? image.mimeType : undefined;
-		images.push({ data: image.data, mimeType });
+		if (isImagePayload(image) && image.data) images.push(image);
 	}
 	return images;
 }
@@ -866,7 +858,7 @@ function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly Ima
 	const source = readMediaPath(result.details);
 	const links = resultImages(result).map(image => ({
 		text: imagePlaceholder(image),
-		blob: imageBlob({ data: image.data, mimeType: image.mimeType ?? "image/png" }),
+		blob: imageBlob(image),
 		...(source ? { source } : {}),
 	}));
 	return links.length > 0 ? links : undefined;
@@ -960,13 +952,12 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const bytes = Buffer.from(image.data, "base64");
-		const size = imageSize(bytes);
+		const size = imageDimensions(image);
 		return (
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
+				blob={imageBlob(image)}
 				alt={image.mimeType}
 				w={size?.w}
 				h={size?.h}
