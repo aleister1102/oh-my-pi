@@ -1787,6 +1787,14 @@ export interface CaptureRegion {
   height: number
 }
 
+/**
+ * Drop every tree held by the shared parse cache.
+ *
+ * Later block queries reparse on demand, so this only trades a one-off parse
+ * for the memory the trees held; the host calls it once a session sits idle.
+ */
+export declare function clearParseCache(): void
+
 /** Clipboard image payload encoded as PNG bytes. */
 export interface ClipboardImage {
   /** PNG-encoded image bytes. */
@@ -5847,8 +5855,9 @@ export declare function visibleWidth(text: string, tabWidth: number): number
  * [`enclosing_block_boundaries`], [`block_range_at`] and [`node_chain_at`]
  * are synchronous and parse on the JS thread when their source is not
  * cached; awaiting this first makes that parse a cache hit. Resolves without
- * parsing when the language is unrecognized or the source is over 2 MiB,
- * where a typical tree would not fit the cache's memory budget.
+ * parsing when the language is unrecognized or the source is over the cache's
+ * per-entry limit (about 768 KiB), where a typical tree would not fit its
+ * memory budget.
  */
 export declare function warmBlockParse(options: BlockParseOptions): Promise<undefined>
 

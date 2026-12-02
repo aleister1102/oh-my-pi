@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ## [19.4.5] - 2026-12-05
+### Changed
+
+- Images that come from messages now keep at most 32 MiB of decoded bytes and are decoded again on demand, so sessions with many images use less memory.
+
+### Fixed
 
 ### Added
 
