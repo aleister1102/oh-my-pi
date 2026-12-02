@@ -55,12 +55,14 @@ const COST_PER_MARKDOWN_NODE: usize = 256;
 
 /// Budget for all retained slots, in [`tree_cost`] bytes.
 ///
-/// The smallest budget under which re-reading a working set of large
-/// (150-350 KB) files caches as well as the old source-length bound did;
-/// typical sessions stay at a fraction of it. One hot ~2 MB file can still be
+/// The estimate tracks resident memory closely: a 64 MiB budget filled after
+/// about 2.2 MB of source and held about 54 MB resident. 24 MiB still keeps
+/// the hot set of a coding session (a few 100-300 KB files); a file that
+/// falls out costs a reparse (1.8 ms for 31 KB, 7 ms for 117 KB, 37 ms for
+/// 743 KB). One hot file of up to [`MAX_ENTRY_SOURCE_BYTES`] can still be
 /// cached (it evicts everything else, which is what LRU should do when that
 /// file *is* the working set).
-pub const MAX_RETAINED_BYTES: usize = 64 << 20;
+pub const MAX_RETAINED_BYTES: usize = 24 << 20;
 
 /// Largest source worth parsing for retention.
 ///
@@ -1191,5 +1193,23 @@ mod tests {
 			(0, 0, 0, 0, 0)
 		);
 		assert_eq!((cache.max_entries, cache.max_retained_bytes), (3, 1 << 20));
+	}
+
+	#[test]
+	fn clearing_the_global_cache_only_costs_a_reparse() {
+		let code = "fn clear_probe_unique_9f3a() -> u32 { 7 }\n";
+		let before = parse_cached(code, SupportLang::Rust, Some("clear_probe.rs"))
+			.expect("parses")
+			.expect("tree");
+
+		clear_parse_cache();
+		// Other tests share the global cache, so only this source's lookup is
+		// asserted: after a clear it must reparse to an equivalent tree.
+		let after = parse_cached(code, SupportLang::Rust, Some("clear_probe.rs"))
+			.expect("reparses")
+			.expect("tree");
+
+		assert_eq!(before.root_node().to_sexp(), after.root_node().to_sexp());
+		assert_eq!(after.root_node().end_byte(), code.len());
 	}
 }

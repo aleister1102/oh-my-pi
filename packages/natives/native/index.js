@@ -75,6 +75,7 @@ export const blockRangeAt = nativeBindings.blockRangeAt ?? missingNativeExport("
 export const chromiumDeviceId = nativeBindings.chromiumDeviceId ?? missingNativeExport("chromiumDeviceId");
 export const chromiumExit = nativeBindings.chromiumExit ?? missingNativeExport("chromiumExit");
 export const chromiumProcesses = nativeBindings.chromiumProcesses ?? missingNativeExport("chromiumProcesses");
+export const clearParseCache = nativeBindings.clearParseCache ?? missingNativeExport("clearParseCache");
 export const closeDesktopEventTaps = nativeBindings.closeDesktopEventTaps ?? missingNativeExport("closeDesktopEventTaps");
 export const copyToClipboard = nativeBindings.copyToClipboard ?? missingNativeExport("copyToClipboard");
 export const cosineSimilarityPairs = nativeBindings.cosineSimilarityPairs ?? missingNativeExport("cosineSimilarityPairs");
