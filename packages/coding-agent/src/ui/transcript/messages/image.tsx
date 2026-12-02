@@ -8,9 +8,9 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerBase64Blob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
-import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
+import { readImageHeaderDimensions } from "../../../utils/image-resize";
 
 /** An image content part (base64 bytes). */
 export interface ImagePart {
@@ -19,26 +19,48 @@ export interface ImagePart {
 	readonly mimeType: string;
 }
 
-const blobIds = new Map<string, string>();
-
-/** The blob id of a base64 payload (registered once). */
-export function imageBlob(image: ImagePart): string {
-	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
-	let id = blobIds.get(cacheKey);
-	if (id === undefined || !getBlob(id)) {
-		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-		blobIds.set(cacheKey, id);
-	}
-	return id;
+/** The message part that owns a base64 payload; ids and sizes are remembered per part and die with it. */
+export interface ImageOwner {
+	readonly data: string;
+	readonly mimeType?: string;
 }
 
-interface ImageSource extends ImagePart {
+interface ImageSource {
+	readonly payload: ImageOwner;
 	readonly blob: string;
-	readonly size: ImageHeaderDimensions | undefined;
+	size?: { readonly w: number; readonly h: number } | null;
 }
 
-// Streaming answers rebuild nodes around the same attachments. Reuse their metadata, not the nodes.
-const imageSources = new WeakMap<ImagePart, ImageSource>();
+// Streaming answers rebuild nodes around the same attachments. Keep the
+// registered bytes tied to an immutable snapshot in case the owner changes.
+const imageSources = new WeakMap<ImageOwner, ImageSource>();
+
+function imageSource(image: ImageOwner): ImageSource {
+	const mimeType = image.mimeType ?? "image/png";
+	let source = imageSources.get(image);
+	if (!source || source.payload.data !== image.data || source.payload.mimeType !== mimeType) {
+		const payload = { data: image.data, mimeType };
+		source = { payload, blob: registerBase64Blob(payload, mimeType) };
+		imageSources.set(image, source);
+	}
+	return source;
+}
+
+/** The blob id of a base64 payload (decoded and hashed once per payload). */
+export function imageBlob(image: ImageOwner): string {
+	return imageSource(image).blob;
+}
+
+/** Pixel size of the image's header, read once per payload. */
+export function imageDimensions(image: ImageOwner): { readonly w: number; readonly h: number } | undefined {
+	const source = imageSource(image);
+	if (source.size === undefined) {
+		const bytes = getBlob(source.blob)?.bytes;
+		const dims = bytes ? readImageHeaderDimensions(bytes) : undefined;
+		source.size = dims ? { w: dims.width, h: dims.height } : null;
+	}
+	return source.size ?? undefined;
+}
 
 /** Props that let a terminal open `filePath` from the image (a click zooms; the menu opens the file). */
 export function openableImage(filePath: string | undefined): {
@@ -139,21 +161,14 @@ export function ImageNode(props: {
 	/** Terminal-only look facts. */
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
-	const { image } = props;
-	let source = imageSources.get(image);
-	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
-		const blob = imageBlob(image);
-		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
-		source = { data: image.data, mimeType: image.mimeType, blob, size };
-		imageSources.set(image, source);
-	}
-	const { blob, size } = source;
+	const blob = imageBlob(props.image);
+	const size = imageDimensions(props.image);
 	return (
 		<image
 			key={props.nodeKey}
 			blob={blob}
-			w={size?.width}
-			h={size?.height}
+			w={size?.w}
+			h={size?.h}
 			alt={props.alt}
 			title={props.title}
 			href={() => openableImage(read(props.path)).href}
