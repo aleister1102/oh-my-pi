@@ -446,12 +446,58 @@ export function cloudflareWorkersAiModelManagerOptions(): ModelManagerOptions<"w
 	};
 }
 
-/** Liquid AI judges: the authored d1 rows. */
-export function liquidModelManagerOptions(): ModelManagerOptions<"liquid-systemone"> {
+/** Credentials and transport for Liquid AI judge discovery. */
+export interface LiquidModelManagerConfig {
+	apiKey?: string;
+	fetch?: FetchImpl;
+}
+
+const LIQUID_API_ORIGIN = "https://api.liquid.ai";
+
+/**
+ * Liquid AI judges: the authored d1 rows plus any model Liquid lists. `GET /decisions/v1/models` uses
+ * the TypeSafe card envelope, so a listed id the seed lacks (a release newer than the seed) is added
+ * with neutral pricing; seed rows keep their authored cost and limits.
+ */
+export function liquidModelManagerOptions(
+	config: LiquidModelManagerConfig = {},
+): ModelManagerOptions<"liquid-systemone"> {
+	const { apiKey } = config;
+	const staticModels = seedModels<"liquid-systemone">("liquid");
 	return {
 		providerId: "liquid",
 		cacheProviderId: resolveModelCacheProviderId("liquid"),
-		staticModels: seedModels<"liquid-systemone">("liquid"),
+		staticModels,
+		...(apiKey
+			? {
+					fetchDynamicModels: async () => {
+						const discovered = await fetchTypeSafeModels({
+							apiKey,
+							baseUrl: `${LIQUID_API_ORIGIN}/decisions`,
+							fetch: config.fetch,
+						});
+						if (!discovered) return discovered;
+						const seeded = new Set(staticModels.map(model => model.id));
+						const added = discovered
+							.filter(model => !seeded.has(model.id))
+							.map((model): ModelSpec<"liquid-systemone"> => ({
+								id: model.id,
+								name: model.name,
+								api: "liquid-systemone",
+								provider: "liquid",
+								baseUrl: LIQUID_API_ORIGIN,
+								kind: "judge",
+								reasoning: false,
+								input: ["text", "image"],
+								supportsTools: false,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: null,
+								maxTokens: null,
+							}));
+						return [...staticModels, ...added];
+					},
+				}
+			: undefined),
 	};
 }
 
