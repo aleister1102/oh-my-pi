@@ -1,0 +1,255 @@
+name: Fork release
+
+on:
+  schedule:
+    - cron: "37 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'aleister1102/oh-my-pi' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      CARGO_BUILD_JOBS: "4"
+      GIT_TERMINAL_PROMPT: "0"
+      RAYON_NUM_THREADS: "4"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check for an unpublished upstream version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/can1357/oh-my-pi/releases/latest |
+            jq -er 'select(.draft == false and .prerelease == false) | .tag_name')
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$tag" =~ $stable ]]; then
+            echo '::error::The upstream latest release is not a stable vX.Y.Z tag.'
+            exit 1
+          fi
+
+          # A successful list with no matching release is the only absence signal.
+          # API errors, including HTTP 404, fail this step instead of allowing a release.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | [.tag_name, .draft, .prerelease] | @tsv')
+          while IFS=$'\t' read -r fork_tag draft prerelease; do
+            if [[ "$fork_tag" == "$tag" ]]; then
+              if [[ "$draft" != false || "$prerelease" != false ]]; then
+                echo "::error::An unpublished or prerelease GitHub release already uses $tag. Review it before retrying."
+                exit 1
+              fi
+              echo "::notice::$tag is already published on this fork."
+              exit 0
+            fi
+            if [[ "$draft" == false && "$prerelease" == false && "$fork_tag" =~ $stable ]]; then
+              newest=$(printf '%s\n' "$tag" "$fork_tag" | LC_ALL=C sort -V | tail -n 1)
+              if [[ "$newest" != "$tag" ]]; then
+                echo "::notice::Skipping $tag because this fork already published newer version $fork_tag."
+                exit 0
+              fi
+            fi
+          done <<< "$releases"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Select the release source
+        id: source
+        if: steps.version.outputs.tag != ''
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          ref="refs/tags/$TAG"
+          git fetch --no-tags https://github.com/can1357/oh-my-pi.git \
+            refs/heads/main:refs/fork-release/upstream-main \
+            "$ref:refs/fork-release/upstream-tag"
+          upstream_main=$(git rev-parse --verify 'refs/fork-release/upstream-main^{commit}')
+          upstream_tag=$(git rev-parse --verify 'refs/fork-release/upstream-tag^{commit}')
+          if ! git merge-base --is-ancestor "$upstream_tag" "$upstream_main"; then
+            echo "::error::Upstream $TAG is not reachable from upstream main."
+            exit 1
+          fi
+
+          fork_tip=$(git rev-parse --verify HEAD)
+          base=$(git merge-base "$fork_tip" "$upstream_main")
+          merges=$(git rev-list --merges "$upstream_main..$fork_tip")
+          if [[ -n "$merges" ]]; then
+            echo '::error::Fork-only history contains a merge commit; a linear fork stack is required.'
+            exit 1
+          fi
+          printf 'Fork main: %s\nUpstream main: %s\nUpstream %s: %s\nMerge base: %s\n' \
+            "$fork_tip" "$upstream_main" "$TAG" "$upstream_tag" "$base"
+
+          version=${TAG#v}
+          release_git=(git -c user.name='github-actions[bot]'
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com'
+            -c commit.gpgsign=false)
+          if git merge-base --is-ancestor "$base" "$upstream_tag"; then
+            git checkout --detach "$fork_tip"
+            # Use stable committer metadata so retries can verify a previously pushed tag.
+            "${release_git[@]}" rebase --no-update-refs --no-rebase-merges \
+              --reapply-cherry-picks --empty=stop --committer-date-is-author-date \
+              --onto "$upstream_tag" "$base"
+
+            # The tag must not introduce workflows that are not on fork main.
+            workflow_changes=$(git diff --name-only "$fork_tip" HEAD -- .github/workflows)
+            if [[ -n "$workflow_changes" ]]; then
+              git restore --source="$fork_tip" --staged --worktree -- .github/workflows
+              git diff --cached --quiet -- . ':(exclude).github/workflows'
+              stamp=$(git show -s --format=%cI HEAD)
+              GIT_AUTHOR_DATE="$stamp" GIT_COMMITTER_DATE="$stamp" \
+                "${release_git[@]}" commit -m 'ci: kept fork main workflows for the release tag'
+            fi
+          elif git merge-base --is-ancestor "$upstream_tag" "$base"; then
+            fork_version=$(jq -er '.version | strings' packages/coding-agent/package.json)
+            if [[ "$fork_version" != "$version" ]]; then
+              echo "::notice::Fork main is beyond $TAG and has version $fork_version. Skipping $TAG."
+              exit 0
+            fi
+          else
+            echo "::error::Upstream $TAG and the fork merge base are not on the same lineage."
+            exit 1
+          fi
+
+          candidate=$(git rev-parse --verify HEAD)
+          if [[ "$candidate" == "$fork_tip" ]]; then
+            # Upstream CI treats any v* tag on main's HEAD as its own release.
+            stamp=$(git show -s --format=%cI "$candidate")
+            candidate=$(GIT_AUTHOR_DATE="$stamp" GIT_COMMITTER_DATE="$stamp" \
+              "${release_git[@]}" commit-tree "$candidate^{tree}" -p "$candidate" -m "ci(release): publish fork $TAG")
+          fi
+          candidate_version=$(jq -er '.version | strings' packages/coding-agent/package.json)
+          if [[ "$candidate_version" != "$version" ]]; then
+            echo "::error::Candidate version $candidate_version does not match $TAG."
+            exit 1
+          fi
+          echo "Candidate: $candidate"
+
+          # Reuse a prepared tag only when it identifies the exact candidate commit.
+          fork_url="https://github.com/$GITHUB_REPOSITORY.git"
+          existing=$(git ls-remote --refs "$fork_url" "$ref")
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags "$fork_url" "$ref:refs/fork-release/prepared-tag"
+            prepared=$(git rev-parse --verify 'refs/fork-release/prepared-tag^{commit}')
+            if [[ "$prepared" != "$candidate" ]]; then
+              echo "::error::Fork tag $TAG points to $prepared, not candidate $candidate."
+              exit 1
+            fi
+          fi
+          {
+            echo "commit=$candidate"
+            echo "version=$version"
+            if [[ -z "$existing" ]]; then echo 'push_tag=true'; fi
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.source.outputs.commit != ''
+        with:
+          bun-version-file: package.json
+
+      - name: Install the pinned host Rust toolchain
+        if: steps.source.outputs.commit != ''
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          channel=$(sed -n 's/^channel = "\(nightly-[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)"$/\1/p' rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo '::error::Expected a date-pinned Rust nightly in rust-toolchain.toml.'
+            exit 1
+          fi
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - name: Build the host binary
+        if: steps.source.outputs.commit != ''
+        shell: bash
+        run: |
+          bun install --frozen-lockfile --ignore-scripts --network-concurrency=8
+          OMP_NATIVE_BUILD_BACKEND=cargo bun run build:native
+          bun run gen:prompts
+          bun --cwd=packages/coding-agent run build
+
+      - name: Verify and package omp
+        if: steps.source.outputs.commit != ''
+        shell: bash
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          release="$RUNNER_TEMP/fork-release"
+          install -d "$release/bin"
+          install -m 755 packages/coding-agent/dist/omp "$release/bin/omp"
+
+          state=$(mktemp -d "$RUNNER_TEMP/omp-smoke.XXXXXX")
+          mkdir -p "$state/home" "$state/agent"
+          (
+            cd "$state"
+            export HOME="$state/home" PI_CODING_AGENT_DIR="$state/agent"
+            actual=$("$release/bin/omp" --version)
+            if [[ "$actual" != "omp/$VERSION" ]]; then
+              echo "::error::Built omp reported '$actual', expected 'omp/$VERSION'."
+              exit 1
+            fi
+            "$release/bin/omp" --help >/dev/null
+            "$release/bin/omp" --smoke-test
+          )
+
+          cd "$release"
+          COPYFILE_DISABLE=1 tar -czf omp-darwin-arm64.tar.gz bin/omp
+          shasum -a 256 omp-darwin-arm64.tar.gz > checksums.txt
+
+      - name: Push only the candidate tag
+        if: steps.source.outputs.push_tag == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          CANDIDATE: ${{ steps.source.outputs.commit }}
+        run: |
+          fork_url="https://github.com/$GITHUB_REPOSITORY.git"
+          # The branch may have advanced during the build. Do not tag an old workflow tree.
+          git fetch --no-tags "$fork_url" refs/heads/main:refs/fork-release/current-main
+          if ! git diff --quiet "$CANDIDATE" refs/fork-release/current-main -- .github/workflows; then
+            echo '::error::Fork main workflows changed during the run. Retry from the current main.'
+            exit 1
+          fi
+
+          # Scope authentication to this push and mask the derived credential, too.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git push --no-follow-tags "$fork_url" \
+              "$CANDIDATE:refs/tags/$TAG"
+
+      - name: Verify the remote tag and publish
+        if: steps.source.outputs.commit != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          CANDIDATE: ${{ steps.source.outputs.commit }}
+        run: |
+          git fetch --no-tags "https://github.com/$GITHUB_REPOSITORY.git" \
+            "refs/tags/$TAG:refs/fork-release/published-tag"
+          if [[ "$(git rev-parse --verify 'refs/fork-release/published-tag^{commit}')" != "$CANDIDATE" ]]; then
+            echo "::error::Fork tag $TAG does not point to the tested commit."
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/fork-release"
+          gh release create "$TAG" omp-darwin-arm64.tar.gz checksums.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$TAG" \
+            --notes "Apple Silicon build of fork commit $CANDIDATE. Install with mise: github:aleister1102/oh-my-pi@latest."
