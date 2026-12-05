@@ -141,7 +141,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	kilo: config => kiloModelManagerOptions(config),
 	"kimi-code": config => kimiCodeModelManagerOptions(config),
 	"kimi-code-global": config => kimiCodeModelManagerOptions(config, "kimi-code-global"),
-	liquid: () => liquidModelManagerOptions(),
+	liquid: config => liquidModelManagerOptions(config),
 	litellm: config => litellmModelManagerOptions(config),
 	local: () => localModelManagerOptions(),
 	"lm-studio": config => lmStudioModelManagerOptions(config),
