@@ -10,6 +10,14 @@
 - Added `fallbackImageCountBudget` to `models.yml`: the per-request image limit for models no catalog rule or `imageCountBudget` covers (default 5), or `off` to send every image ([#20477](https://github.com/can1357/oh-my-pi/issues/20477))
 - `/resume` folds a conversation's rewinds, edits and retries into one row that resumes its newest branch ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - Alt+E in `/resume` unfolds a conversation into its tree: the prompt each branch split after, and each resumable branch named by what it asked next ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
+- `/skill:<name>` can load multiple skills in a single prompt. Unknown skill names stay in the prompt ([#12535](https://github.com/can1357/oh-my-pi/pull/12535)).
+- `web_search` accepts an optional `model` selector for each query. Without it, the configured `web` role chain still applies ([#11926](https://github.com/can1357/oh-my-pi/pull/11926)).
+- `omp gc --apfs-compressor` selects the APFS compressor, and `--compress-exclude` skips specific sessions and their artifacts ([#17251](https://github.com/can1357/oh-my-pi/issues/17251)).
+
+### Changed
+
+- Free-text `ask` answers, hook editors, and the advisor instructions editor honor `spelling.*` settings on macOS ([#12517](https://github.com/can1357/oh-my-pi/pull/12517)).
+- `omp` loads the browser accessibility engine only when an audit runs ([#16775](https://github.com/can1357/oh-my-pi/pull/16775)).
 
 ### Fixed
 
@@ -36,6 +44,7 @@
 - Fixed a subagent's `browser.open` taking over a tab another agent opened under the same name: it drove the other agent's page, or, on another browser, was told to close it. The open is now refused and names the agent that holds the tab; a subagent can still reuse a tab its parent opened, as it is ([#21676](https://github.com/can1357/oh-my-pi/pull/21676) by [@will-bogusz](https://github.com/will-bogusz))
 - The `computer` tool's guidance now says `UserIntervened` also comes from Windows takeovers, which wait for you to pause before they start ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed quitting printing the "Resume this session with" hint before omp finished handing the terminal back, so the last screen update and terminal resets landed after the hint; `/restart` likewise waits for the hand-back before starting the new process ([#21829](https://github.com/can1357/oh-my-pi/pull/21829) by [@oshinop](https://github.com/oshinop))
+- Resuming or pruning a compacted session reads the needed journal records without keeping discarded history in memory ([#16517](https://github.com/can1357/oh-my-pi/pull/16517)).
 
 ## [19.4.4] - 2026-12-04
 
