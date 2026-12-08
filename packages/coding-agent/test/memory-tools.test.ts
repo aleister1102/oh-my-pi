@@ -839,7 +839,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const retainSpy = vi.spyOn(state, "forceRetainCurrentSession").mockResolvedValue();
 		const perBank = ownedBanks(state).map(memory => ({
 			flush: vi.spyOn(memory, "flushExtractions"),
-			sleep: vi.spyOn(memory, "sleepAsync"),
+			sleep: vi.spyOn(memory, "sleep"),
 			close: vi.spyOn(memory, "close"),
 		}));
 
