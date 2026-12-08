@@ -110,6 +110,9 @@ describe("local LLM", () => {
 				summarize,
 			),
 		).toBe("Configured summary.");
-		expect(prompts).toEqual(["Environment profile (1):\n- User prefers tea", "Scoped profile (1):\n- User prefers tea"]);
+		expect(prompts).toEqual([
+			"Environment profile (1):\n- User prefers tea",
+			"Scoped profile (1):\n- User prefers tea",
+		]);
 	});
 });
