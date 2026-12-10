@@ -43,6 +43,7 @@ import {
 import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";

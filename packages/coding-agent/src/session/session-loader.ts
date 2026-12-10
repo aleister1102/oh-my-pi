@@ -967,7 +967,10 @@ export async function loadSessionMessagesReadOnly(filePath: string, storage?: Se
 	return displayMessages;
 }
 
-async function loadPositionedTranscript(filePath: string, options: BuildSessionContextOptions): Promise<AgentMessage[]> {
+async function loadPositionedTranscript(
+	filePath: string,
+	options: BuildSessionContextOptions,
+): Promise<AgentMessage[]> {
 	const byId = new Map<string, PositionedSessionEntry>();
 	let leafId: string | null = null;
 	let lastSelfSelected: string | null = null;
