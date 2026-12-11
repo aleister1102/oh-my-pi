@@ -39,7 +39,6 @@ import {
 	CURRENT_SESSION_VERSION,
 	type CompactionEntry,
 	type FileEntry,
-	type RawFileEntry,
 	type SessionEntry,
 	type SessionHeader,
 	sessionEntryLeafId,
