@@ -1615,7 +1615,9 @@ export class SessionManager {
 	 * it held, and the last of them. A title change whose append waited behind
 	 * that rewrite skips the append when the body already holds its entry.
 	 */
-	#landedRewrite: Pick<SessionBodyStamp, "entryCount" | "lastEntryId" | "revision"> & { sessionFile: string } | undefined;
+	#landedRewrite:
+		| (Pick<SessionBodyStamp, "entryCount" | "lastEntryId" | "revision"> & { sessionFile: string })
+		| undefined;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
@@ -4065,7 +4067,8 @@ export class SessionManager {
 						const length = size - appendStart;
 						if (length > 0 && length <= Buffer.byteLength(attempted)) {
 							const [, tail] = await this.#storage.readTextSlices(file, 0, length);
-							if (Buffer.byteLength(tail) === length && attempted.startsWith(tail)) this.#expectedDiskSize = size;
+							if (Buffer.byteLength(tail) === length && attempted.startsWith(tail))
+								this.#expectedDiskSize = size;
 						}
 					}
 				}

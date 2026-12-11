@@ -4025,8 +4025,8 @@ export class SessionMaintenance {
 		});
 		if (result.automaticContinuationBlocked) {
 			const deadEndFirstKeptId = model
-				? (prepareCompaction(this.#compactionPathEntries(), compactionSettings, model, this.#tokenizer)?.firstKeptEntryId ??
-					null)
+				? (prepareCompaction(this.#compactionPathEntries(), compactionSettings, model, this.#tokenizer)
+						?.firstKeptEntryId ?? null)
 				: null;
 			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
 			this.#midTurnDeadEndPendingPrePrompt = deadEndFirstKeptId;
