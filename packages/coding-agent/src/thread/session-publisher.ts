@@ -68,7 +68,6 @@ import {
 } from "../session/queued-messages";
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { RequestTrace, RequestTraceState } from "../session/request-trace";
-import type { SessionEntry } from "../session/session-entries";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
@@ -207,8 +206,8 @@ export class SessionPublisher {
 	/** Last published view state; undefined until the current watch sent its snapshot. */
 	#view: DiffedViewState | undefined;
 	#viewSources: ViewSources | undefined;
-	/** Entries main holds (kept across watches), by identity, in order, and the body revision they were read at. */
-	#entries: SessionEntry[] = [];
+	/** Number of entries main holds, kept across watches without retaining their payloads here. */
+	#entriesCount = 0;
 	#entriesRevision = 0;
 	#scheduled = false;
 	#closed = false;
@@ -558,29 +557,20 @@ export class SessionPublisher {
 
 	/**
 	 * What main's entry list lacks, recorded as sent: the entries appended since
-	 * it last received any, or the whole list once the journal was rewritten
-	 * (body revision bump, or a published endpoint no longer in place).
+	 * it last received any, or the whole list once the journal's body revision changes.
 	 * Undefined when main is current.
 	 */
 	#entriesDelta(): SessionEntriesDelta | undefined {
 		const manager = this.session.sessionManager;
-		const current = manager.getEntriesView();
+		const count = manager.getEntryCount();
 		const revision = manager.bodyRevision;
-		const published = this.#entries;
-		const last = published.length - 1;
-		const extends_ =
-			revision === this.#entriesRevision &&
-			current.length >= published.length &&
-			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
-		if (extends_ && current.length === published.length) return undefined;
+		const previousCount = this.#entriesCount;
+		const append = revision === this.#entriesRevision && count >= previousCount;
+		if (append && count === previousCount) return undefined;
+		const entries = toWireData(manager.getEntryRange(append ? previousCount : 0, count));
 		this.#entriesRevision = revision;
-		if (extends_) {
-			const added = current.slice(published.length);
-			for (const entry of added) published.push(entry);
-			return { kind: "append", entries: toWireData(added) };
-		}
-		this.#entries = [...current];
-		return { kind: "replace", entries: toWireData(this.#entries) };
+		this.#entriesCount = count;
+		return append ? { kind: "append", entries } : { kind: "replace", entries };
 	}
 
 	#publishView(): void {

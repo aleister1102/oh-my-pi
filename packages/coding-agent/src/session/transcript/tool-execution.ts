@@ -129,7 +129,7 @@ export function jobResultOf(entry: {
 
 /** The last frames of jobs that settled after their calls returned, by call id, as `entries` recorded them. */
 export function jobResults(
-	entries: readonly { readonly type: string; readonly customType?: string; readonly data?: unknown }[],
+	entries: Iterable<{ readonly type: string; readonly customType?: string; readonly data?: unknown }>,
 ): Map<string, JobResultData> {
 	const recorded = new Map<string, JobResultData>();
 	for (const entry of entries) {
