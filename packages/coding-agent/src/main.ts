@@ -1407,7 +1407,7 @@ export async function createSessionManager(
 	if (parsed.continue) {
 		const manager = await continueRecent();
 		// Nothing to resume (none left, or all open elsewhere): start up as a plain launch would.
-		if (manager.getEntries().length === 0) parsed.continue = false;
+		if (manager.getEntryCount() === 0) parsed.continue = false;
 		return manager;
 	}
 	// A named session is new: it never auto-resumes.

@@ -152,12 +152,13 @@ import {
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
+	isTranscriptEntry,
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
+import { applyShakeImages, projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
@@ -1151,24 +1152,7 @@ export class SessionMaintenance {
 		return result;
 	}
 
-	/**
-	 * Strip image content blocks from every message on the current branch and
-	 * persist the rewrite. Iterates `SessionManager.iterateBranch()` in place — both
-	 * `SessionMessageEntry.message` and `CustomMessageEntry.content` arrays
-	 * are mutated, then `rewriteEntries` durably commits the new shape. The
-	 * agent's runtime view is rebuilt from the freshly-mutated entries so any
-	 * provider sessions caching message identity (Codex Responses) are torn
-	 * down to force a clean replay on the next turn.
-	 *
-	 * Every stripped block is measured with the active tokenizer so callers can
-	 * report real savings, and the share of those savings that predates the
-	 * transcript usage anchor is recorded against it. Without that correction
-	 * the anchor keeps charging the provider-reported prompt for images that are
-	 * gone and the context meter reads stale-high until the next response.
-	 *
-	 * No-op when the branch carries no images; returns `{ removed: 0, tokensFreed: 0 }`
-	 * and skips the disk rewrite.
-	 */
+	/** Drop images from the active model's history without deleting them from the transcript. */
 	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
 		const result = await this.shake("images");
 		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
@@ -1177,7 +1161,7 @@ export class SessionMaintenance {
 	/** Publish the model-only edits before rebasing the live provider and advisor runtimes. */
 	async #commitShake(
 		delta: ShakeDelta,
-		savings: readonly (readonly [entryIndex: number, tokens: number])[],
+		savings: readonly (readonly [entryId: string, tokens: number])[],
 		result: ShakeResult,
 		opts: SessionShakeOptions,
 		assertCurrent: () => void,
@@ -1199,12 +1183,13 @@ export class SessionMaintenance {
 			assertCurrent();
 			// A running turn may have appended its provider usage while the artifact was being saved.
 			// Credit the prefix of the anchor that's current at publication, not the one at plan time.
-			const branch = manager.getModelBranchView();
+			const branch = manager.getModelContextBranch();
 			const { anchorIndex, isAnchored } = branchUsageAnchor(branch);
 			const anchor = branch[anchorIndex];
 			if (anchor?.type !== "message" || anchor.message.role !== "assistant") return;
 			let removed = 0;
-			for (const [index, tokens] of savings) if (isAnchored(index)) removed += tokens;
+			const anchoredIds = new Set(branch.filter((_, index) => isAnchored(index)).map(entry => entry.id));
+			for (const [entryId, tokens] of savings) if (anchoredIds.has(entryId)) removed += tokens;
 			if (removed > 0)
 				delta.anchor = {
 					entryId: anchor.id,
@@ -1217,7 +1202,7 @@ export class SessionMaintenance {
 		if (
 			this.#host.sessionId() !== sessionId ||
 			manager.branchNavigationRevision !== navigation ||
-			(manager.getLeafId() !== id && !manager.getBranchView().some(entry => entry.id === id))
+			(manager.getLeafId() !== id && !manager.findLastBranchEntry(entry => entry.id === id))
 		) {
 			return result;
 		}
@@ -1260,12 +1245,20 @@ export class SessionMaintenance {
 		const model = this.#model;
 		const sessionId = this.#host.sessionId();
 		const assertCurrent = () => {
+			const latestBoundary = () =>
+				manager.findLastBranchEntry(
+					entry =>
+						entry.id === leaf ||
+						entry.type === "compaction" ||
+						entry.type === "reset_boundary" ||
+						entry.customType === SHAKE_DELTA_TYPE,
+				);
 			if (
 				opts.signal?.aborted ||
 				opts.isCurrent?.() === false ||
 				this.#model !== model ||
 				this.#host.sessionId() !== sessionId ||
-				(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0)) ||
+				(manager.getLeafId() !== leaf && (!leaf || latestBoundary()?.id !== leaf)) ||
 				manager.bodyRevision !== revision ||
 				manager.branchNavigationRevision !== navigation
 			) {
@@ -1273,14 +1266,16 @@ export class SessionMaintenance {
 			}
 		};
 		assertCurrent();
-		const branchEntries = manager.getModelBranch();
-		const savings: [entryIndex: number, tokens: number][] = [];
+		// Keep locally visible messages through the compaction boundary, even if
+		// the provider's opaque replacement no longer bills that part of the wire.
+		const branchEntries = manager.getModelContextBranch({ transcript: true, collapseCompactedHistory: true });
+		const savings: [entryId: string, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			let removed = 0;
 			let tokensFreed = 0;
-			for (const [index, original] of branchEntries.entries()) {
+			for (const original of branchEntries) {
 				const { entry, removed: dropped } = applyShakeImages(original);
 				if (!dropped) continue;
 				if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
@@ -1292,7 +1287,7 @@ export class SessionMaintenance {
 				delta.ops.push({ kind: "images", entryId: original.id });
 				removed += dropped;
 				tokensFreed += saved;
-				savings.push([index, saved]);
+				savings.push([original.id, saved]);
 			}
 			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
 			if (removed === 0) return result;
@@ -1300,29 +1295,14 @@ export class SessionMaintenance {
 		}
 
 		if (mode === "thinking") {
-			const latestCompaction = getLatestCompactionEntry(this.#host.sessionManager.iterateBranch("compaction"));
-			let compactionIndex = -1;
-			const hasRemoteReplacementHistory = getOpenAiRemoteCompactionPayload(latestCompaction) !== undefined;
-			let anchorIndex = -1;
-			let index = 0;
-			for (const entry of this.#host.sessionManager.iterateBranch()) {
-				if (entry.id === latestCompaction?.id) {
-					compactionIndex = index;
-					anchorIndex = -1;
-				}
-				if (entry.type === "message" && isTranscriptUsageAnchor(entry.message)) anchorIndex = index;
-				index++;
-			}
-			const isAnchored = (at: number) => at < anchorIndex && (!hasRemoteReplacementHistory || at > compactionIndex);
+			const delta: ShakeDelta = { ops: [], at: Date.now() };
 			let removed = 0;
 			let replayedBlocks = 0;
 			let notesDropped = 0;
 			let tokensFreed = 0;
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			const wire = this.#thinkingWire();
-			index = -1;
-			for (const entry of this.#host.sessionManager.iterateBranch()) {
-				index++;
+			for (const entry of branchEntries) {
 				let saved: number;
 				if (entry.type === "message" && entry.message.role === "assistant") {
 					const message = entry.message;
@@ -1336,9 +1316,7 @@ export class SessionMaintenance {
 						replayedBlocks += dropped;
 						continue;
 					}
-					message.content = stripThinking(message.content);
-					this.#host.sessionManager.updateEntry(entry);
-					invalidateMessageCache(message);
+					delta.ops.push({ kind: "thinking", entryId: entry.id });
 					saved = savings;
 					removed += dropped;
 				} else {
@@ -1357,14 +1335,11 @@ export class SessionMaintenance {
 					saved = this.#tokenizer.countMessages(messages, countOptions);
 					// Keep the ID for forks and compaction cutoffs, and the marker
 					// for its aborted assistant; never emit the emptied note itself.
-					note.content = "";
-					note.excludeFromContext = true;
-					this.#host.sessionManager.updateEntry(entry);
-					if ("role" in note) invalidateMessageCache(note);
+					delta.ops.push({ kind: "suppressNote", entryId: entry.id });
 					notesDropped++;
 				}
 				tokensFreed += saved;
-				savings.push([index, saved]);
+				savings.push([entry.id, saved]);
 			}
 			const result: ShakeResult = {
 				mode,
@@ -1379,12 +1354,6 @@ export class SessionMaintenance {
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
 
-		const assertCurrent = () => {
-			if (opts.signal?.aborted || opts.isCurrent?.() === false) throw new CompactionCancelledError();
-		};
-		assertCurrent();
-		const branchEntries = this.#host.sessionManager.getContextBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const wire = this.#thinkingWire();
 		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
@@ -1494,38 +1463,10 @@ export class SessionMaintenance {
 
 		assertCurrent();
 		for (const { region, replacementTokens } of plan.items) {
-			savings.push([region.entryIndex, Math.max(0, region.tokens - replacementTokens)]);
+			savings.push([region.entry.id, Math.max(0, region.tokens - replacementTokens)]);
 		}
 
-		const entrySnapshots = new Map<SessionEntry, SessionEntry>();
-		for (const { region } of plan.items) {
-			for (const touched of shakeRegionTouchedEntries(region)) {
-				if (!entrySnapshots.has(touched)) entrySnapshots.set(touched, structuredClone(touched));
-			}
-		}
-		const anchorEntry = anchorIndex >= 0 ? branchEntries[anchorIndex] : undefined;
-		if (anchorEntry && !entrySnapshots.has(anchorEntry))
-			entrySnapshots.set(anchorEntry, structuredClone(anchorEntry));
-		applyShakeRegions(plan.items);
-		for (const entry of entrySnapshots.keys()) this.#host.sessionManager.updateEntry(entry);
-		try {
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			for (const [entry, snapshot] of entrySnapshots) {
-				Object.assign(entry, snapshot);
-				this.#host.sessionManager.updateEntry(entry);
-			}
-			const sessionContext = this.#host.buildDisplaySessionContext();
-			this.#host.agent.replaceMessages(sessionContext.messages);
-			throw error;
-		}
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes("shake");
-		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-
-		return {
+		const result: ShakeResult = {
 			mode,
 			toolResultsDropped: plan.toolResultsDropped,
 			toolResultsCompacted: plan.toolResultsCompacted,
@@ -1910,7 +1851,7 @@ export class SessionMaintenance {
 			};
 
 			if (selectedMethod === "spotlight" || selectedMethod === "shake") {
-				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
+				const pathEntries = snapshot?.entries ?? manager.getModelContextBranch();
 				const beforeTokens = this.#projectCurrentBranchContextTokens();
 				const targetTokens = compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 				const result =
@@ -1970,7 +1911,7 @@ export class SessionMaintenance {
 			}
 
 			if (selectedMethod === "smolscan") {
-				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
+				const pathEntries = snapshot?.entries ?? this.#compactionPathEntries();
 				const smolResult = await this.#executeSmolscan(
 					pathEntries,
 					activeModel,
@@ -2437,6 +2378,7 @@ export class SessionMaintenance {
 				entry.type === "custom_message" ||
 				entry.type === "branch_summary" ||
 				entry.type === "compaction" ||
+				entry.customType === SHAKE_DELTA_TYPE ||
 				entry.type === "reset_boundary",
 		);
 		return match?.id !== sourceLeafId;
@@ -3329,8 +3271,8 @@ export class SessionMaintenance {
 		const sessionManager = this.#host.sessionManager;
 		const latest = getLatestCompactionEntry(sessionManager.iterateBranch("compaction"));
 		return getOpenAiRemoteCompactionPayload(latest) === undefined
-			? sessionManager.getContextBranch(this.#contextBuildOptions)
-			: sessionManager.getBranch();
+			? sessionManager.getModelContextBranch(this.#contextBuildOptions)
+			: sessionManager.getModelBranch();
 	}
 
 	/**
@@ -3502,6 +3444,8 @@ export class SessionMaintenance {
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
 		this.#failedRemoteSpeculation = undefined;
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
@@ -4092,7 +4036,7 @@ export class SessionMaintenance {
 			// and MUST re-arm rather than stay suppressed until provider overflow.
 			const deadEndFirstKeptId = this.#midTurnCompactionDeadEnds.get(activeMessages);
 			const prep = model
-				? prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
+				? prepareCompaction(this.#compactionPathEntries(), compactionSettings, model, this.#tokenizer)
 				: undefined;
 			if (prep === undefined || (deadEndFirstKeptId !== null && prep.firstKeptEntryId === deadEndFirstKeptId)) {
 				return;
@@ -4142,7 +4086,7 @@ export class SessionMaintenance {
 		});
 		if (result.automaticContinuationBlocked) {
 			const deadEndFirstKeptId = model
-				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
+				? (prepareCompaction(this.#compactionPathEntries(), compactionSettings, model, this.#tokenizer)
 						?.firstKeptEntryId ?? null)
 				: null;
 			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
@@ -4281,7 +4225,7 @@ export class SessionMaintenance {
 		// A cut point inside the failing turn is not older reclaimable history.
 		// Require a delivered assistant turn in the part being summarized;
 		// shake selects its own victims and has a no-progress guard.
-		const payloadBranch = trustedPayloadRejection ? this.#host.sessionManager.getModelBranch() : undefined;
+		const payloadBranch = trustedPayloadRejection ? this.#compactionPathEntries() : undefined;
 		const reclaimablePayloadHistory =
 			trustedPayloadRejection &&
 			compactionAvailable &&
@@ -5726,7 +5670,7 @@ export class SessionMaintenance {
 	 */
 	#readsArchiveText(
 		archive = snapcompact.getPreservedArchive(
-			getLatestCompactionEntry(this.#host.sessionManager.getBranchView())?.preserveData,
+			getLatestCompactionEntry(this.#host.sessionManager.iterateBranch("compaction"))?.preserveData,
 		),
 	): boolean {
 		const reader = this.#model && archiveReader(this.#model);
@@ -5900,7 +5844,7 @@ export class SessionMaintenance {
 		// elide/image tiers below can never shrink it): rebuild the archive at
 		// a threshold-derived frame budget.
 		const frameRescue = await this.#rescueSnapcompactFrameOverflow(
-			this.#host.sessionManager.getContextBranch(),
+			this.#host.sessionManager.getModelContextBranch(),
 			resolveMethodSettings(this.#compactionSettings, "snapcompact"),
 			signal,
 			options.pendingTokens,
@@ -5971,8 +5915,9 @@ export class SessionMaintenance {
 			preserveData: withoutRetainedPromptBudget(result.preserveData),
 		});
 		path.pop(); // The retained span ends before the uncommitted compaction.
+		const modelPath = projectShakeBranch(path);
 		const fits = (budget: number): boolean => {
-			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
+			const block = pendingRetainedPromptsBlock(modelPath, result.firstKeptEntryId, budget);
 			return !block || this.#tokenizer.countTokens(block.text) <= room;
 		};
 		// The configured budget fits: nothing to save, and no budget carried from the previous archive either.
@@ -5983,7 +5928,7 @@ export class SessionMaintenance {
 		// The block's real token count drifts from its ~4 chars/token budget and adds
 		// the retained-prompts template; shrink by the overshoot until it fits.
 		for (let attempt = 0; budget > 0; attempt++) {
-			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
+			const block = pendingRetainedPromptsBlock(modelPath, result.firstKeptEntryId, budget);
 			if (!block) break;
 			const overshoot = this.#tokenizer.countTokens(block.text) - room;
 			if (overshoot <= 0) break;
@@ -8205,7 +8150,7 @@ export class SessionMaintenance {
 		const signal = controller.signal;
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
-			const branchEntries = this.#host.sessionManager.getModelBranch();
+			const branchEntries = this.#compactionPathEntries();
 			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal);
 			if (signal.aborted) {
 				await emitAuto(
