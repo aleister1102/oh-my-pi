@@ -1267,7 +1267,12 @@ export class SessionMaintenance {
 		assertCurrent();
 		// Keep locally visible messages through the compaction boundary, even if
 		// the provider's opaque replacement no longer bills that part of the wire.
-		const branchEntries = manager.getModelContextBranch({ transcript: true, collapseCompactedHistory: true });
+		// A provider-native remote compaction is read in full: a model that cannot replay it reads the
+		// history behind it, which shake must still be able to reach.
+		const branchEntries =
+			getOpenAiRemoteCompactionPayload(getLatestCompactionEntry(manager.iterateBranch("compaction"))) === undefined
+				? manager.getModelContextBranch({ transcript: true, collapseCompactedHistory: true })
+				: manager.getModelBranch();
 		const savings: [entryId: string, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
