@@ -448,7 +448,7 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
  * When each tool call among `entries` began running (wall-clock ms), by call id, from its
  * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
  */
-export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
+export function toolExecutionStartTimes(entries: Iterable<SessionEntry>): Map<string, number> {
 	const starts = new Map<string, number>();
 	for (const entry of entries) {
 		const start = readToolExecutionStart(entry);

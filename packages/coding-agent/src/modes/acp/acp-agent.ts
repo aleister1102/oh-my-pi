@@ -2736,7 +2736,7 @@ export class AcpAgent implements Agent {
 	 * return from, so restore the journaled pre-plan selection and record the exit.
 	 */
 	async #leaveJournaledPlanMode(session: AgentSession): Promise<void> {
-		const entry = session.sessionManager.getBranchView().findLast(candidate => candidate.type === "mode_change");
+		const entry = session.sessionManager.findLastBranchEntry(candidate => candidate.type === "mode_change");
 		if (entry?.type !== "mode_change") return;
 		const prePlan = readPrePlanJournalData(entry.data);
 		if (entry.mode !== "plan" && !(entry.mode === "none" && prePlan)) return;

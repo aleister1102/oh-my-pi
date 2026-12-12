@@ -655,6 +655,7 @@ import {
 	promptDigestOfEntry,
 	SessionTools,
 	type SessionToolsHost,
+	SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE,
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
@@ -951,7 +952,7 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 
 /** What a branch says about the prompt cache its newest cached reply left. */
 interface BranchPromptCacheObservation {
-	reply: AssistantMessage;
+	reply: Pick<AssistantMessage, "provider" | "model" | "timestamp" | "usage">;
 	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
@@ -962,24 +963,19 @@ interface BranchPromptCacheObservation {
 	promptDigest: string | undefined;
 }
 
-/**
- * A branch view folded up to `scanned`. The session manager extends its
- * memoized view in place on append and hands out a new array otherwise, so a
- * later read of the same array folds only the appended entries.
- */
+/** The folded state at `leaf`, without holding the decoded branch or its reply content. */
 interface BranchPromptCacheScan {
-	branch: readonly SessionEntry[];
-	scanned: number;
+	branchRevision: number;
+	bodyRevision: number;
+	leaf: string | null;
 	/** Newest system prompt digest recorded in the scanned entries. */
 	digest: string | undefined;
 	observation: BranchPromptCacheObservation | undefined;
 }
 
-/** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
-function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
-	const { branch } = scan;
-	for (let index = scan.scanned; index < branch.length; index++) {
-		const entry = branch[index]!;
+/** Fold the journal entries that affect the newest reply's prompt cache. */
+function scanBranchPromptCache(scan: BranchPromptCacheScan, entries: Iterable<SessionEntry>): void {
+	for (const entry of entries) {
 		const digest = promptDigestOfEntry(entry);
 		if (digest !== null) {
 			scan.digest = digest;
@@ -1008,9 +1004,21 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const reply = entry.message;
 		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
-		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false, promptDigest: scan.digest };
+		// A served-model fallback retags the reply; the cache belongs to the requested model.
+		const fallback = reply.content.find(block => block.type === "fallback");
+		scan.observation = {
+			reply: {
+				provider: reply.provider,
+				model: fallback?.type === "fallback" ? fallback.from.model : reply.model,
+				timestamp: reply.timestamp,
+				usage: reply.usage,
+			},
+			warmedAt: 0,
+			refreshMissed: false,
+			compacted: false,
+			promptDigest: scan.digest,
+		};
 	}
-	scan.scanned = branch.length;
 }
 
 type AgentContinueSkipReason =
@@ -7590,12 +7598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const observed = this.#branchPromptCacheObservation();
 		if (!observed) return undefined;
 		const { reply } = observed;
-		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
-		const fallback = reply.content.find(block => block.type === "fallback");
-		const model = this.#modelRegistry.find(
-			reply.provider,
-			fallback?.type === "fallback" ? fallback.from.model : reply.model,
-		);
+		const model = this.#modelRegistry.find(reply.provider, reply.model);
 		if (!model) return undefined;
 		const retention = cfgProvidersCacheRetention.get(this.settings);
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
@@ -7636,16 +7639,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The branch's newest reply that used the prompt cache, with what followed it
 	 * (the latest warm refresh, a compaction) and the system prompt digest
-	 * recorded before it. Each entry is folded once per branch view.
+	 * recorded before it. Appends fold only the new matching records.
 	 */
 	#branchPromptCacheObservation(): BranchPromptCacheObservation | undefined {
-		const branch = this.sessionManager.getBranchView();
+		const manager = this.sessionManager;
+		const branchRevision = manager.getBranchRevision();
+		const bodyRevision = manager.bodyRevision;
+		const leaf = manager.getLeafId();
 		let scan = this.#branchPromptCacheScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, digest: undefined, observation: undefined };
+		if (scan?.branchRevision !== branchRevision || scan.bodyRevision !== bodyRevision) {
+			scan = { branchRevision, bodyRevision, leaf: null, digest: undefined, observation: undefined };
 			this.#branchPromptCacheScan = scan;
 		}
-		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
+		if (scan.leaf !== leaf) {
+			scanBranchPromptCache(
+				scan,
+				manager.iterateBranchMatching(
+					entry =>
+						entry.messageRole === "assistant" ||
+						entry.type === "model_usage" ||
+						entry.type === "compaction" ||
+						entry.type === "reset_boundary" ||
+						entry.customType === SHAKE_DELTA_TYPE ||
+						entry.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE,
+					scan.leaf ?? undefined,
+				),
+			);
+			scan.leaf = leaf;
+		}
 		return scan.observation;
 	}
 

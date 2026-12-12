@@ -12,7 +12,6 @@ import {
 	isEnotdir,
 	isRecord,
 	JSONL_PARSE_WINDOW,
-	jsonlWindowEnd,
 	parseJsonlLenient,
 	parseJsonlLenientAsync,
 } from "@oh-my-pi/pi-utils";
@@ -277,7 +276,7 @@ export async function visitEntriesFromFileStream(
 		const view = sink.flush();
 		if (!view) return;
 		let consumed = 0;
-		const emit = async (entry: FileEntry, start: number, end: number): Promise<void> => {
+		const emit = (entry: FileEntry, start: number, end: number): void => {
 			if (!sawFirstEntry) {
 				sawFirstEntry = true;
 				applyTitleSlot(entry, titleSlot);
@@ -287,7 +286,6 @@ export async function visitEntriesFromFileStream(
 			recordsSeen++;
 			entriesSinceYield++;
 			if (recordsSeen >= maxRecords) stopped = true;
-			await yieldToMacrotask();
 		};
 		const skipMalformed = (from: number, to: number): void => {
 			for (let index = from; index < to; index++) {
@@ -308,6 +306,10 @@ export async function visitEntriesFromFileStream(
 			const firstNewline = view.indexOf(0x0a, consumed);
 			if (firstNewline < 0) break;
 			const start = consumed;
+			const lineBytes = firstNewline + 1 - start;
+			const pause = yieldToMacrotask(lineBytes);
+			if (pause) await pause;
+			parseWorkSinceYield += lineBytes;
 			const firstLine = decoder.decode(view.subarray(start, firstNewline)).trim();
 			if (!sawFirstLine) {
 				sawFirstLine = true;
@@ -328,7 +330,7 @@ export async function visitEntriesFromFileStream(
 			} catch {}
 			if (lineEntry) {
 				consumed = firstNewline + 1;
-				await emit(lineEntry, start, consumed);
+				emit(lineEntry, start, consumed);
 				continue;
 			}
 			let recordEnd = firstNewline;
@@ -336,10 +338,16 @@ export async function visitEntriesFromFileStream(
 			// A record that spans many physical lines must not be re-parsed from its start at
 			// every newline (quadratic for a pretty-printed JSON file): gallop to a newline
 			// where the value settles, then bisect to the first such newline.
-			const probe = (end: number) => Bun.JSONL.parseChunk(view, start, end + 1);
+			const probe = async (end: number) => {
+				const bytes = end + 1 - start;
+				const pause = yieldToMacrotask(bytes);
+				if (pause) await pause;
+				parseWorkSinceYield += bytes;
+				return Bun.JSONL.parseChunk(view, start, end + 1);
+			};
 			const settled = (result: { values: unknown[]; error?: unknown; done: boolean }): boolean =>
 				result.values.length > 0 || Boolean(result.error) || result.done;
-			let parsed = probe(recordEnd);
+			let parsed = await probe(recordEnd);
 			if (!settled(parsed)) {
 				const lastNewline = view.lastIndexOf(0x0a);
 				let low = recordEnd;
@@ -347,7 +355,7 @@ export async function visitEntriesFromFileStream(
 				for (let step = 4096; low < lastNewline; step *= 2) {
 					const next = view.indexOf(0x0a, low + step);
 					const candidate = next >= 0 ? next : lastNewline;
-					const attempt = probe(candidate);
+					const attempt = await probe(candidate);
 					if (settled(attempt)) {
 						high = candidate;
 						parsed = attempt;
@@ -370,7 +378,7 @@ export async function visitEntriesFromFileStream(
 						let candidate = view.lastIndexOf(0x0a, middle);
 						if (candidate <= low) candidate = view.indexOf(0x0a, middle + 1);
 						if (candidate <= low || candidate >= high) break;
-						const attempt = probe(candidate);
+						const attempt = await probe(candidate);
 						if (settled(attempt)) {
 							high = candidate;
 							parsed = attempt;
@@ -389,7 +397,7 @@ export async function visitEntriesFromFileStream(
 				// record keeps its trailing whitespace and newline.
 				const valueEnd = error ? read : recordEnd + 1;
 				consumed = recordEnd + 1;
-				await emit(values[0] as FileEntry, start, valueEnd);
+				emit(values[0] as FileEntry, start, valueEnd);
 				if (error && !stopped) skipMalformed(read, recordEnd);
 			} else {
 				// Malformed before any value: skip its physical line only.
@@ -398,7 +406,6 @@ export async function visitEntriesFromFileStream(
 				consumed = nextNewline + 1;
 				skipMalformed(errorStart, nextNewline);
 			}
-			if (awaitingMoreData) break;
 		}
 		sink.consume(consumed);
 		offset += consumed;
@@ -445,7 +452,8 @@ export async function visitEntriesFromFileStream(
 			sink.append(chunk);
 			// Parsing before the chunk closes a line re-scans the unfinished record.
 			if (chunk.includes(0x0a)) await drain();
-			await yieldToMacrotask();
+			const pause = yieldToMacrotask();
+			if (pause) await pause;
 		}
 	} finally {
 		await handle?.close();

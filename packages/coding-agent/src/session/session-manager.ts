@@ -725,6 +725,8 @@ export class SessionEntryIndex {
 	#treePositionMemo: { generation: number | undefined; position: SessionTreePosition | undefined } | undefined;
 	/** Compactions on the active branch. An append to the leaf updates the count without reading history. */
 	#compactionMemo: { revision: number; count: number } | undefined;
+	/** Own assistant prompt-cache counters since the latest compaction or reset, without retaining the branch. */
+	#assistantCacheMemo: ({ revision: number } & AssistantCacheStatistics) | undefined;
 
 	clear(closeReader = true): void {
 		this.#metadataCache = undefined;
@@ -740,6 +742,7 @@ export class SessionEntryIndex {
 		this.#branchRevision++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
+		this.#assistantCacheMemo = undefined;
 		if (closeReader) {
 			readerRegistry.unregister(this);
 			if (this.#readerFd !== undefined) fs.closeSync(this.#readerFd);
@@ -810,6 +813,11 @@ export class SessionEntryIndex {
 		if (extendsLeaf && entry.type === "compaction" && this.#compactionMemo?.revision === this.#branchRevision) {
 			this.#compactionMemo.count++;
 		}
+		const usageMemo = this.#assistantCacheMemo;
+		if (extendsLeaf && usageMemo?.revision === this.#branchRevision) {
+			if (entry.type === "compaction" || entry.type === "reset_boundary") this.#assistantCacheMemo = undefined;
+			else this.#addAssistantCacheUsage(usageMemo, entry);
+		}
 		const cache = this.#branchCache;
 		const branch = cache?.branch.deref();
 		if (
@@ -875,12 +883,21 @@ export class SessionEntryIndex {
 	entryPosition(id: string): number {
 		return this.#ordered.findIndex(entry => entry.id === id);
 	}
+
+	entryIdAt(index: number): string | undefined {
+		return this.#ordered[index]?.id;
+	}
 	entryMetadata(): Iterable<SessionContextEntryMetadata> {
 		return this.#ordered.values();
 	}
 	has(id: string): boolean {
 		return this.#entriesById.has(id);
 	}
+
+	entryRange(start: number, end: number): SessionEntry[] {
+		return this.#ordered.slice(start, end).map(entry => this.get(entry.id, false)!);
+	}
+
 	get(id: string, retainIdentity = true): SessionEntry | undefined {
 		const indexed = this.#entriesById.get(id);
 		if (!indexed) return undefined;
@@ -988,26 +1005,23 @@ export class SessionEntryIndex {
 	 * or off-branch history so `cache_hit` reflects current agent cache health.
 	 */
 	assistantCacheUsage(): AssistantCacheStatistics {
-		const branch = this.branchView();
 		let memo = this.#assistantCacheMemo;
-		if (memo?.branch !== branch) {
-			memo = this.#assistantCacheMemo = { branch, scanned: 0, input: 0, cacheRead: 0, cacheWrite: 0 };
-		}
-		for (; memo.scanned < branch.length; memo.scanned++) {
-			const entry = branch[memo.scanned]!;
-			if (entry.type === "compaction" || entry.type === "reset_boundary") {
-				memo.input = 0;
-				memo.cacheRead = 0;
-				memo.cacheWrite = 0;
-				continue;
+		if (memo?.revision !== this.#branchRevision) {
+			memo = { revision: this.#branchRevision, input: 0, cacheRead: 0, cacheWrite: 0 };
+			for (const entry of this.leafToRootMetadata()) {
+				if (entry.type === "compaction" || entry.type === "reset_boundary") break;
+				if (entry.messageRole === "assistant") this.#addAssistantCacheUsage(memo, this.get(entry.id, false)!);
 			}
-			if (entry.type === "message" && entry.message.role === "assistant" && entry.message.usage) {
-				memo.input += entry.message.usage.input;
-				memo.cacheRead += entry.message.usage.cacheRead;
-				memo.cacheWrite += entry.message.usage.cacheWrite;
-			}
+			this.#assistantCacheMemo = memo;
 		}
 		return { input: memo.input, cacheRead: memo.cacheRead, cacheWrite: memo.cacheWrite };
+	}
+
+	#addAssistantCacheUsage(total: AssistantCacheStatistics, entry: SessionEntry): void {
+		if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.message.usage) return;
+		total.input += entry.message.usage.input;
+		total.cacheRead += entry.message.usage.cacheRead;
+		total.cacheWrite += entry.message.usage.cacheWrite;
 	}
 
 	#computeTreePosition(): SessionTreePosition | undefined {
@@ -1138,9 +1152,9 @@ export class SessionEntryIndex {
 	metadataPath(id: string | null | undefined = this.#leaf): IndexedSessionEntry[] {
 		return this.#metadataLeafPath(id).reverse();
 	}
-	contextLeafPath(options?: BuildSessionContextOptions): SessionEntry[] {
+	contextLeafPath(options?: BuildSessionContextOptions, includeShakeEdits?: boolean): SessionEntry[] {
 		const path = this.#metadataLeafPath();
-		const entries = selectSessionContextEntriesFromLeafPath(path, id => this.get(id)!, options);
+		const entries = selectSessionContextEntriesFromLeafPath(path, id => this.get(id)!, options, includeShakeEdits);
 		if (!options?.transcript || options.collapseCompactedHistory) {
 			// Retain both provider and collapsed-display dependencies, never the
 			// full transcript requested by an export or historical navigation.
@@ -1356,9 +1370,8 @@ interface AtomicEntryBatch {
  * bump the revision); the title slot and header are small and compared by value.
  */
 interface SessionBodyStamp {
-	entries: readonly SessionEntry[];
 	entryCount: number;
-	lastEntry: SessionEntry | undefined;
+	lastEntryId: string | undefined;
 	revision: number;
 	/** Serialized title slot and header lines. */
 	prefix: string;
@@ -1602,7 +1615,7 @@ export class SessionManager {
 	 * it held, and the last of them. A title change whose append waited behind
 	 * that rewrite skips the append when the body already holds its entry.
 	 */
-	#landedRewrite: { sessionFile: string; entryCount: number; lastEntry: SessionEntry | undefined } | undefined;
+	#landedRewrite: Pick<SessionBodyStamp, "entryCount" | "lastEntryId" | "revision"> & { sessionFile: string } | undefined;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
@@ -2355,7 +2368,6 @@ export class SessionManager {
 	#serializeBody(): SessionFileBody {
 		const titleLine = this.#titleSlotLine();
 		const headerLine = this.#lineFor(this.#header);
-		const entries = this.#entries;
 		const lines = [titleLine, headerLine];
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		const positions: SessionFileBody["positions"] = [];
@@ -2378,9 +2390,8 @@ export class SessionManager {
 			}),
 		);
 		const stamp: SessionBodyStamp = {
-			entries,
 			entryCount: this.#index.count(),
-			lastEntry: entries.at(-1),
+			lastEntryId: positions.at(-1)?.id,
 			revision: this.#bodyRevision,
 			prefix: titleLine + headerLine,
 		};
@@ -2605,7 +2616,12 @@ export class SessionManager {
 					return false;
 				}
 				this.#recordFullRewrite(body, sessionFile);
-				this.#landedRewrite = { sessionFile, entryCount: body.stamp.entryCount, lastEntry: body.stamp.lastEntry };
+				this.#landedRewrite = {
+					sessionFile,
+					entryCount: body.stamp.entryCount,
+					lastEntryId: body.stamp.lastEntryId,
+					revision: body.stamp.revision,
+				};
 				if (this.#unsavedWaitingEntry === waitingInBody) this.#unsavedWaitingEntry = undefined;
 				if (this.#atomicRewriteDirty && this.#appendEntriesRecordedSince(sessionFile, body.stamp)) {
 					this.#atomicRewriteDirty = false;
@@ -2634,17 +2650,16 @@ export class SessionManager {
 	 * header, a replaced history), which only a full rewrite saves.
 	 */
 	#entriesRecordedSince(stamp: SessionBodyStamp): readonly SessionEntry[] | undefined {
-		const entries = this.#entries;
+		const count = this.#index.count();
 		if (
-			stamp.entries !== entries ||
-			entries.length < stamp.entryCount ||
-			entries[stamp.entryCount - 1] !== stamp.lastEntry ||
+			count < stamp.entryCount ||
+			this.#index.entryIdAt(stamp.entryCount - 1) !== stamp.lastEntryId ||
 			stamp.revision !== this.#bodyRevision ||
 			stamp.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)
 		) {
 			return undefined;
 		}
-		return entries.slice(stamp.entryCount);
+		return this.#index.entryRange(stamp.entryCount, count);
 	}
 
 	/**
@@ -2816,11 +2831,15 @@ export class SessionManager {
 	 */
 	#landedRewriteHolds(sessionFile: string, entry: SessionEntry): boolean {
 		const landed = this.#landedRewrite;
-		if (!landed || landed.sessionFile !== sessionFile) return false;
-		const entries = this.#entries;
-		if (landed.entryCount === 0 || entries[landed.entryCount - 1] !== landed.lastEntry) return false;
-		// From the end: the entry is recent, and most entries the body holds lie before it.
-		const at = entries.lastIndexOf(entry);
+		if (
+			!landed ||
+			landed.sessionFile !== sessionFile ||
+			landed.revision !== this.#bodyRevision ||
+			this.#index.entryIdAt(landed.entryCount - 1) !== landed.lastEntryId
+		) {
+			return false;
+		}
+		const at = this.#index.entryPosition(entry.id);
 		return at !== -1 && at < landed.entryCount;
 	}
 
@@ -2947,6 +2966,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#bodyRevision++;
 		this.#cold = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
@@ -2985,6 +3005,7 @@ export class SessionManager {
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
 		this.#index.rebuild(entries);
+		this.#bodyRevision++;
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -3051,6 +3072,7 @@ export class SessionManager {
 		const restoredLeaf = retainedAncestor(batch.externalLeafChanged ? batch.externalLeafId : batch.preBatchLeafId);
 		this.#entries = retained;
 		this.#index.rebuild(retained);
+		this.#bodyRevision++;
 		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
 	}
 
@@ -4043,8 +4065,7 @@ export class SessionManager {
 						const length = size - appendStart;
 						if (length > 0 && length <= Buffer.byteLength(attempted)) {
 							const [, tail] = await this.#storage.readTextSlices(file, 0, length);
-							if (Buffer.byteLength(tail) === length && attempted.startsWith(tail))
-								this.#recordFullRewrite(size);
+							if (Buffer.byteLength(tail) === length && attempted.startsWith(tail)) this.#expectedDiskSize = size;
 						}
 					}
 				}
@@ -5352,6 +5373,11 @@ export class SessionManager {
 		return this.#index.count();
 	}
 
+	/** Read only the requested journal slice, in persistence order. */
+	getEntryRange(start: number, end: number): SessionEntry[] {
+		return this.#index.entryRange(start, end);
+	}
+
 	hasEntryType(type: SessionEntry["type"]): boolean {
 		return this.#index.hasType(type);
 	}
@@ -5366,13 +5392,27 @@ export class SessionManager {
 		}
 	}
 
+	/** Current-branch metadata in path order; never decodes a journal payload. */
+	iterateBranchMetadata(): Iterable<SessionContextEntryMetadata> {
+		return this.#index.metadataPath().values();
+	}
+
+	/** Current-branch entries in path order, reading only records whose metadata matches. */
+	*iterateBranchMatching(
+		predicate: (metadata: SessionContextEntryMetadata) => boolean,
+		afterId?: string,
+	): IterableIterator<SessionEntry> {
+		const ids: string[] = [];
+		for (const entry of this.#index.leafToRootMetadata()) {
+			if (entry.id === afterId) break;
+			if (predicate(entry)) ids.push(entry.id);
+		}
+		for (let i = ids.length - 1; i >= 0; i--) yield this.#index.get(ids[i]!, false)!;
+	}
+
 	/** Current-branch entries, in path order, whose payload-free metadata matches; others are never read. */
 	getBranchMatching(predicate: (metadata: SessionContextEntryMetadata) => boolean): SessionEntry[] {
-		const entries: SessionEntry[] = [];
-		for (const metadata of this.#index.metadataPath()) {
-			if (predicate(metadata)) entries.push(this.#index.get(metadata.id, false)!);
-		}
-		return entries;
+		return [...this.iterateBranchMatching(predicate)];
 	}
 
 	/**
@@ -5405,11 +5445,6 @@ export class SessionManager {
 		return undefined;
 	}
 
-	/** All journal entries for the session mirror. File-backed history may require a fresh array. */
-	getEntriesView(): readonly SessionEntry[] {
-		return this.#storage instanceof FileSessionStorage ? this.getEntries() : this.#entries;
-	}
-
 	/**
 	 * The active-leaf branch (same entries as `getBranch()`) without the
 	 * defensive copy. The array is the manager's memo: never mutate it. It is
@@ -5419,14 +5454,15 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
-	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
+
+	/** Explicit full history with model-only edits; normal context replay uses the selected closure below. */
 	getModelBranch(): SessionEntry[] {
-		return this.getModelBranchView().slice();
+		return projectShakeBranch(this.getBranch());
 	}
 
-	/** Read-only model branch for synchronous accounting and context assembly. */
-	getModelBranchView(): readonly SessionEntry[] {
-		return this.#index.modelBranchView(this.#bodyRevision);
+	/** Only the retained model dependencies, with branch-local edits applied. */
+	getModelContextBranch(options?: BuildSessionContextOptions): SessionEntry[] {
+		return projectShakeBranch(this.#index.contextLeafPath(options, true).reverse());
 	}
 
 	/** Advances when the active branch is replaced or an entry's payload changes; appending to the leaf keeps it. */
@@ -5582,6 +5618,7 @@ export class SessionManager {
 			}
 			this.#entries = this.getEntries().filter(candidate => candidate.id !== entryId);
 			this.#index.rebuild(this.#entries);
+			this.#bodyRevision++;
 			if (entry.type === "message" && entry.message.role === "assistant") {
 				const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
 				// Off-branch like late usage: totals count every entry, and the kept
@@ -5729,6 +5766,7 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
 		this.#index.rebuild(this.#entries);
+		this.#bodyRevision++;
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
@@ -6369,7 +6407,7 @@ export function hasConversationalHistory(entries: Iterable<FileEntry>): boolean 
  * Latest persisted `session_init` contract among already-loaded entries, or
  * null when the transcript carries none.
  */
-export function extractSessionInit(entries: readonly FileEntry[]): PersistedSessionInit | null {
+export function extractSessionInit(entries: Iterable<FileEntry>): PersistedSessionInit | null {
 	let init: PersistedSessionInit | null = null;
 	for (const entry of entries) {
 		if (entry.type !== "session_init") continue;
