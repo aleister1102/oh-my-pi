@@ -27,6 +27,7 @@ import {
 	cfgCompactionDropUseless,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
+	cfgCompactionSpotlightTargetTokens,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
@@ -258,8 +259,9 @@ describe("AgentSession shake", () => {
 			expect(rewrite).not.toHaveBeenCalled();
 		});
 
-		it("elides history behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
+		it.each(["shake", "compact"] as const)("elides behind an unreadable remote compaction via %s", async mode => {
 			seedToolResult("X".repeat(4000));
+			const startId = sessionManager.getBranch()[0]!.id;
 			const keptId = sessionManager.appendMessage(userText("kept", Date.now()));
 			const compactionItem = { type: "compaction", encrypted_content: "opaque-native-state" };
 			sessionManager.appendCompaction("Remote compaction placeholder", "Remote compaction", keptId, 10_000, {
@@ -271,10 +273,15 @@ describe("AgentSession shake", () => {
 			appendRecentProtectedTail();
 			syncAgent();
 
-			const result = await session.shake("elide");
-
-			expect(result).toMatchObject({ mode: "elide", toolResultsDropped: 1 });
-			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
+			if (mode === "compact") {
+				cfgCompactionSpotlightTargetTokens.set(session.settings, 200);
+				const result = await session.compact(undefined, { mode: "shake" });
+				expect(result).toMatchObject({ firstKeptEntryId: startId, details: { toolResultsDropped: 1 } });
+			} else {
+				const result = await session.shake("elide");
+				expect(result).toMatchObject({ mode: "elide", toolResultsDropped: 1 });
+				expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
+			}
 		});
 
 		it("does not commit an asynchronous shake to a different branch", async () => {
