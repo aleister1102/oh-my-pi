@@ -713,7 +713,7 @@ export class TurnRecovery {
 		const sessionId = sessionManager.getSessionId();
 		if (this.#demotedReasoningRestoredFor !== sessionId) {
 			this.#demotedReasoningRestoredFor = sessionId;
-			const refusedModels = demotedReasoningRefusals(sessionManager.getBranchView());
+			const refusedModels = demotedReasoningRefusals(sessionManager.iterateBranch("custom"));
 			if (refusedModels.size > 0) {
 				this.#demotedReasoningOmittedFor = sessionId;
 				this.#demotedReasoningRefusedModels = refusedModels;

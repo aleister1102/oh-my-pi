@@ -453,6 +453,7 @@ export function selectSessionContextEntriesFromLeafPath(
 	path: readonly SessionContextEntryMetadata[],
 	read: (id: string) => SessionEntry,
 	options?: BuildSessionContextOptions,
+	includeShakeEdits = !options?.transcript,
 ): SessionEntry[] {
 	if (options?.transcript && !options.collapseCompactedHistory) return path.map(entry => read(entry.id));
 	// Mirror buildSessionContextFromLeafPath: with a model, the boundary is the
@@ -560,6 +561,18 @@ export function selectSessionContextEntriesFromLeafPath(
 	// Keep the latest reset marker even when a later compaction wins, so notes
 	// and rollover request attribution retain their original lower bound.
 	if (resetIdx >= 0) selected.add(path[resetIdx].id);
+	if (includeShakeEdits) {
+		// A shake can sit outside the contiguous kept span but still edit a
+		// retained prompt that predates it. Keep these events without decoding
+		// the original messages the model no longer reads.
+		let hasSelectedTarget = false;
+		for (let i = path.length - 1; i >= 0; i--) {
+			const entry = path[i]!;
+			if ((entry.type === "message" || entry.type === "custom_message") && selected.has(entry.id))
+				hasSelectedTarget = true;
+			if (hasSelectedTarget && entry.customType === SHAKE_DELTA_TYPE) selected.add(entry.id);
+		}
+	}
 	return path.filter(entry => selected.has(entry.id)).map(entry => read(entry.id));
 }
 

@@ -20,6 +20,7 @@ import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings"
 import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import type { AgentSession } from "../session/agent-session";
 import type { CompletionJournal } from "../session/model-usage-journal";
+import type { SessionContextEntryMetadata } from "../session/session-context";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import type { SessionEntry } from "../session/session-entries";
 import { normalizeCaption, safeHead, STEP_CAPTION_MAX_WIDTH } from "../utils/caption";
@@ -141,15 +142,16 @@ export async function requestStepSummary(
  * only.
  */
 export function stepSummariesFromUsage(
-	branch: readonly SessionEntry[],
-	entries: readonly SessionEntry[],
+	branch: Iterable<SessionEntry | SessionContextEntryMetadata>,
+	entries: Iterable<SessionEntry>,
 	deobfuscate: (text: string) => string,
 ): Map<number, string> {
 	// Each branch entry's step: the latest assistant message at or before it.
 	const stepOf = new Map<string, number>();
 	let step: number | undefined;
 	for (const entry of branch) {
-		if (entry.type === "message" && entry.message.role === "assistant") step = entry.message.timestamp;
+		if ("message" in entry && entry.message.role === "assistant") step = entry.message.timestamp;
+		else if ("assistantTimestamp" in entry && entry.assistantTimestamp !== undefined) step = entry.assistantTimestamp;
 		if (step !== undefined) stepOf.set(entry.id, step);
 	}
 	const summaries = new Map<number, string>();
