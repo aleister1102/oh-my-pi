@@ -206,6 +206,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	iterateEntries(type?: SessionEntry["type"]): IterableIterator<SessionEntry>;
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	/** Payload-free facts for transcript accounting. */
+	iterateBranchMetadata?(): Iterable<SessionContextEntryMetadata>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */

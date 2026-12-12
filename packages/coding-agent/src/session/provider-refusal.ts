@@ -70,7 +70,7 @@ export function providerRefusalData(message: AssistantMessage): ProviderRefusalD
  * the refusal after which a session leaves that reasoning out, so a resumed
  * session can pick the choice back up.
  */
-export function demotedReasoningRefusals(entries: readonly SessionEntry[]): Set<string> {
+export function demotedReasoningRefusals(entries: Iterable<SessionEntry>): Set<string> {
 	const models = new Set<string>();
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== PROVIDER_REFUSAL_CUSTOM_TYPE) continue;
