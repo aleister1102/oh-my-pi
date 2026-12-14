@@ -1,9 +1,17 @@
 name: Fork release
+run-name: ${{ inputs.backfill_tag && format('Fork Windows backfill {0}', inputs.backfill_tag) || 'Fork release' }}
 
 on:
   schedule:
     - cron: "37 6 * * *"
   workflow_dispatch:
+    inputs:
+      backfill_tag:
+        description: Build only a Windows artifact for this existing fork release (vX.Y.Z)
+        type: string
+      backfill_commit:
+        description: Required with backfill_tag; the expected full SHA of the existing fork tag
+        type: string
 
 permissions: {}
 
@@ -12,32 +20,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  prepare:
     if: github.repository == 'aleister1102/oh-my-pi' && github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+      checkout_repository: ${{ steps.source.outputs.checkout_repository }}
+      checkout_commit: ${{ steps.source.outputs.checkout_commit }}
+      push_tag: ${{ steps.source.outputs.push_tag }}
+      build_only: ${{ steps.version.outputs.build_only }}
     env:
-      CARGO_BUILD_JOBS: "4"
       GIT_TERMINAL_PROMPT: "0"
-      RAYON_NUM_THREADS: "4"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ (inputs.backfill_tag || inputs.backfill_commit) && 1 || 0 }}
           persist-credentials: false
 
-      - name: Check for an unpublished upstream version
+      - name: Select a new upstream version or an existing fork release
         id: version
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BACKFILL_TAG: ${{ inputs.backfill_tag }}
+          BACKFILL_COMMIT: ${{ inputs.backfill_commit }}
         run: |
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ -n "$BACKFILL_TAG" || -n "$BACKFILL_COMMIT" ]]; then
+            if [[ ! "$BACKFILL_TAG" =~ $stable || ! "$BACKFILL_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              echo '::error::Backfill requires a stable vX.Y.Z tag and its expected 40-character commit SHA.'
+              exit 1
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$BACKFILL_TAG" |
+              jq -e --arg tag "$BACKFILL_TAG" \
+                '.tag_name == $tag and .draft == false and .prerelease == false' >/dev/null
+            {
+              echo "tag=$BACKFILL_TAG"
+              echo 'build_only=true'
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           tag=$(gh api repos/can1357/oh-my-pi/releases/latest |
             jq -er 'select(.draft == false and .prerelease == false) | .tag_name')
-          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           if [[ ! "$tag" =~ $stable ]]; then
             echo '::error::The upstream latest release is not a stable vX.Y.Z tag.'
             exit 1
@@ -72,8 +103,33 @@ jobs:
         shell: bash
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          BACKFILL_COMMIT: ${{ inputs.backfill_commit }}
+          BUILD_ONLY: ${{ steps.version.outputs.build_only }}
         run: |
           ref="refs/tags/$TAG"
+          version=${TAG#v}
+          fork_url="https://github.com/$GITHUB_REPOSITORY.git"
+          if [[ "$BUILD_ONLY" == true ]]; then
+            git fetch --no-tags --depth=1 "$fork_url" "$ref:refs/fork-release/backfill-tag"
+            candidate=$(git rev-parse --verify 'refs/fork-release/backfill-tag^{commit}')
+            if [[ "$candidate" != "$BACKFILL_COMMIT" ]]; then
+              echo "::error::Fork tag $TAG points to $candidate, not expected $BACKFILL_COMMIT."
+              exit 1
+            fi
+            candidate_version=$(git show "$candidate:packages/coding-agent/package.json" | jq -er '.version | strings')
+            if [[ "$candidate_version" != "$version" ]]; then
+              echo "::error::Tagged version $candidate_version does not match $TAG."
+              exit 1
+            fi
+            {
+              echo "commit=$candidate"
+              echo "version=$version"
+              echo "checkout_repository=$GITHUB_REPOSITORY"
+              echo "checkout_commit=$candidate"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           git fetch --no-tags https://github.com/can1357/oh-my-pi.git \
             refs/heads/main:refs/fork-release/upstream-main \
             "$ref:refs/fork-release/upstream-tag"
@@ -94,7 +150,8 @@ jobs:
           printf 'Fork main: %s\nUpstream main: %s\nUpstream %s: %s\nMerge base: %s\n' \
             "$fork_tip" "$upstream_main" "$TAG" "$upstream_tag" "$base"
 
-          version=${TAG#v}
+          checkout_repository=can1357/oh-my-pi
+          checkout_commit=$upstream_tag
           release_git=(git -c user.name='github-actions[bot]'
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com'
             -c commit.gpgsign=false)
@@ -127,6 +184,8 @@ jobs:
 
           candidate=$(git rev-parse --verify HEAD)
           if [[ "$candidate" == "$fork_tip" ]]; then
+            checkout_repository=$GITHUB_REPOSITORY
+            checkout_commit=$fork_tip
             # Upstream CI treats any v* tag on main's HEAD as its own release.
             stamp=$(git show -s --format=%cI "$candidate")
             candidate=$(GIT_AUTHOR_DATE="$stamp" GIT_COMMITTER_DATE="$stamp" \
@@ -140,7 +199,6 @@ jobs:
           echo "Candidate: $candidate"
 
           # Reuse a prepared tag only when it identifies the exact candidate commit.
-          fork_url="https://github.com/$GITHUB_REPOSITORY.git"
           existing=$(git ls-remote --refs "$fork_url" "$ref")
           if [[ -n "$existing" ]]; then
             git fetch --no-tags "$fork_url" "$ref:refs/fork-release/prepared-tag"
@@ -150,19 +208,85 @@ jobs:
               exit 1
             fi
           fi
+          # Transfer only the unpublished commits. The build jobs fetch the
+          # public base that this bundle uses as a prerequisite.
+          git update-ref refs/fork-release/candidate "$candidate"
+          git bundle create "$RUNNER_TEMP/fork-release.bundle" \
+            refs/fork-release/candidate "^$checkout_commit"
           {
             echo "commit=$candidate"
             echo "version=$version"
+            echo "checkout_repository=$checkout_repository"
+            echo "checkout_commit=$checkout_commit"
             if [[ -z "$existing" ]]; then echo 'push_tag=true'; fi
           } >> "$GITHUB_OUTPUT"
 
+      - name: Upload the selected source
+        if: steps.source.outputs.commit != '' && steps.version.outputs.build_only != 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fork-release-source-${{ steps.source.outputs.commit }}
+          path: ${{ runner.temp }}/fork-release.bundle
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare
+    if: needs.prepare.outputs.commit != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.prepare.outputs.build_only == 'true' && '["windows-x64"]' || '["darwin-arm64","windows-x64"]') }}
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-2025' || 'macos-15' }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "4"
+      GIT_TERMINAL_PROMPT: "0"
+      OMP_NATIVE_BUILD_BACKEND: cargo
+      RAYON_NUM_THREADS: "4"
+    steps:
+      - name: Enable long checkout paths on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ needs.prepare.outputs.checkout_repository }}
+          ref: ${{ needs.prepare.outputs.checkout_commit }}
+          persist-credentials: false
+
+      - name: Download candidate commits
+        if: needs.prepare.outputs.build_only != 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-release-source-${{ needs.prepare.outputs.commit }}
+          path: ${{ runner.temp }}/fork-release-source
+
+      - name: Check out the exact candidate
+        shell: bash
+        env:
+          BUILD_ONLY: ${{ needs.prepare.outputs.build_only }}
+          CANDIDATE: ${{ needs.prepare.outputs.commit }}
+        run: |
+          if [[ "$BUILD_ONLY" != true ]]; then
+            git fetch "$RUNNER_TEMP/fork-release-source/fork-release.bundle" refs/fork-release/candidate
+            git checkout --detach FETCH_HEAD
+          fi
+          if [[ "$(git rev-parse --verify HEAD)" != "$CANDIDATE" ]]; then
+            echo '::error::Checkout does not match the selected release commit.'
+            exit 1
+          fi
+
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: steps.source.outputs.commit != ''
         with:
           bun-version-file: package.json
 
       - name: Install the pinned host Rust toolchain
-        if: steps.source.outputs.commit != ''
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           test "$(uname -m)" = arm64
@@ -175,19 +299,19 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
 
       - name: Build the host binary
-        if: steps.source.outputs.commit != ''
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           bun install --frozen-lockfile --ignore-scripts --network-concurrency=8
-          OMP_NATIVE_BUILD_BACKEND=cargo bun run build:native
+          bun run build:native
           bun run gen:prompts
           bun --cwd=packages/coding-agent run build
 
       - name: Verify and package omp
-        if: steps.source.outputs.commit != ''
+        if: runner.os == 'macOS'
         shell: bash
         env:
-          VERSION: ${{ steps.source.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           release="$RUNNER_TEMP/fork-release"
           install -d "$release/bin"
@@ -209,15 +333,149 @@ jobs:
 
           cd "$release"
           COPYFILE_DISABLE=1 tar -czf omp-darwin-arm64.tar.gz bin/omp
-          shasum -a 256 omp-darwin-arm64.tar.gz > checksums.txt
+          shasum -a 256 omp-darwin-arm64.tar.gz > omp-darwin-arm64.tar.gz.sha256
+
+      - name: Install the pinned Windows Rust toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Expected a Windows x64 runner.' }
+          $toolchain = (Select-String -LiteralPath rust-toolchain.toml -Pattern '^channel = "(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})"$').Matches
+          if ($toolchain.Count -ne 1) { throw 'Expected a date-pinned Rust nightly in rust-toolchain.toml.' }
+          $channel = $toolchain[0].Groups[1].Value + '-x86_64-pc-windows-msvc'
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$channel" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'cargo-target')" >> $env:GITHUB_ENV
+
+      - name: Build the Windows x64 binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          OMP_NATIVE_CARGO_PROFILE: ci
+          RELEASE_TARGETS: win32-x64
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          bun install --frozen-lockfile --ignore-scripts --network-concurrency=8
+          bun run build:native
+          bun run gen:prompts
+          bun run ci:release:build-binaries
+
+      - name: Package and smoke-test the Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $release = Join-Path $env:RUNNER_TEMP 'fork-release'
+          $stage = Join-Path $env:RUNNER_TEMP 'omp-stage'
+          $bin = Join-Path $stage 'bin'
+          New-Item -ItemType Directory -Force -Path $release, $bin | Out-Null
+          Copy-Item 'packages/coding-agent/binaries/omp-windows-x64.exe' (Join-Path $bin 'omp.exe')
+          $archive = Join-Path $release 'omp-windows-x64.zip'
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive)
+
+          $state = Join-Path $env:RUNNER_TEMP 'omp-smoke'
+          $extract = Join-Path $state 'extracted'
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract
+          $exe = Join-Path $extract 'bin/omp.exe'
+          $env:HOME = Join-Path $state 'home'
+          $env:USERPROFILE = $env:HOME
+          $env:APPDATA = Join-Path $state 'appdata'
+          $env:LOCALAPPDATA = Join-Path $state 'local'
+          $env:PI_CODING_AGENT_DIR = Join-Path $state 'agent'
+          $env:PI_NATIVES_DIR = Join-Path $state 'natives'
+          New-Item -ItemType Directory -Force -Path $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:PI_CODING_AGENT_DIR, $env:PI_NATIVES_DIR | Out-Null
+          $addon = 'pi_natives.win32-x64.node'
+          $expectedAddonHash = (Get-FileHash -LiteralPath "packages/natives/native/$addon" -Algorithm SHA256).Hash
+          Push-Location $state
+          try {
+            $actual = & $exe --version
+            if ($LASTEXITCODE -ne 0 -or ($actual -join "`n") -cne "omp/$env:VERSION") {
+              throw "Expected omp/$env:VERSION; got '$actual' (exit $LASTEXITCODE)."
+            }
+            & $exe --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $exe --smoke-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $extractedAddons = @(Get-ChildItem -LiteralPath $env:PI_NATIVES_DIR -Recurse -File -Filter $addon)
+            if ($extractedAddons.Count -eq 0) { throw 'The smoke test did not extract the embedded native addon.' }
+            foreach ($extracted in $extractedAddons) {
+              if ((Get-FileHash -LiteralPath $extracted.FullName -Algorithm SHA256).Hash -ne $expectedAddonHash) {
+                throw 'The extracted native addon does not match the build.'
+              }
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  omp-windows-x64.zip" | Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
+
+      - name: Upload the tested release archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: omp-build-${{ matrix.platform }}-${{ needs.prepare.outputs.commit }}
+          path: ${{ runner.temp }}/fork-release/omp-${{ matrix.platform }}.*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.commit != '' && needs.prepare.outputs.build_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Download the tested release archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: omp-build-*-${{ needs.prepare.outputs.commit }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fork-release
+
+      - name: Verify archive checksums
+        shell: bash
+        working-directory: ${{ runner.temp }}/fork-release
+        run: |
+          cat omp-darwin-arm64.tar.gz.sha256 omp-windows-x64.zip.sha256 > checksums.txt
+          sha256sum -c checksums.txt
+
+      - name: Download the candidate commits
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fork-release-source-${{ needs.prepare.outputs.commit }}
+          path: ${{ runner.temp }}/fork-release-source
+
+      - name: Restore the tested commit for publication
+        shell: bash
+        env:
+          BASE_REPOSITORY: ${{ needs.prepare.outputs.checkout_repository }}
+          BASE_COMMIT: ${{ needs.prepare.outputs.checkout_commit }}
+          CANDIDATE: ${{ needs.prepare.outputs.commit }}
+        run: |
+          git init
+          # Fetch complete history when pushing, so the tag introduces no shallow boundary.
+          git fetch --no-tags "https://github.com/$BASE_REPOSITORY.git" "$BASE_COMMIT"
+          git fetch "$RUNNER_TEMP/fork-release-source/fork-release.bundle" \
+            refs/fork-release/candidate:refs/fork-release/candidate
+          if [[ "$(git rev-parse --verify 'refs/fork-release/candidate^{commit}')" != "$CANDIDATE" ]]; then
+            echo '::error::Candidate bundle does not match the tested commit.'
+            exit 1
+          fi
 
       - name: Push only the candidate tag
-        if: steps.source.outputs.push_tag == 'true'
+        if: needs.prepare.outputs.push_tag == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-          CANDIDATE: ${{ steps.source.outputs.commit }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CANDIDATE: ${{ needs.prepare.outputs.commit }}
         run: |
           fork_url="https://github.com/$GITHUB_REPOSITORY.git"
           # The branch may have advanced during the build. Do not tag an old workflow tree.
@@ -236,12 +494,11 @@ jobs:
               "$CANDIDATE:refs/tags/$TAG"
 
       - name: Verify the remote tag and publish
-        if: steps.source.outputs.commit != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-          CANDIDATE: ${{ steps.source.outputs.commit }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CANDIDATE: ${{ needs.prepare.outputs.commit }}
         run: |
           git fetch --no-tags "https://github.com/$GITHUB_REPOSITORY.git" \
             "refs/tags/$TAG:refs/fork-release/published-tag"
@@ -250,6 +507,6 @@ jobs:
             exit 1
           fi
           cd "$RUNNER_TEMP/fork-release"
-          gh release create "$TAG" omp-darwin-arm64.tar.gz checksums.txt \
+          gh release create "$TAG" omp-darwin-arm64.tar.gz omp-windows-x64.zip checksums.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$TAG" \
-            --notes "Apple Silicon build of fork commit $CANDIDATE. Install with mise: github:aleister1102/oh-my-pi@latest."
+            --notes "Apple Silicon and unsigned Windows x64 builds of fork commit $CANDIDATE. Install with mise: github:aleister1102/oh-my-pi@latest."
