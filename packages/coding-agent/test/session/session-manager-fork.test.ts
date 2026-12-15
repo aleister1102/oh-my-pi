@@ -656,56 +656,68 @@ describe("SessionManager.forkFrom", () => {
 });
 
 describe("forking saved entry bytes", () => {
-	it.each(["static", "live"] as const)("preserves large historical records and remaps offsets on a %s fork", async mode => {
-		using root = TempDir.createSync("omp-session-fork-bytes-");
-		const large = "🐈".repeat(550_000);
-		const pending = toolCall("live");
-		const entries = [
-			message("root", null, user("start")),
-			message("old", "root", assistant([toolCall("old")])),
-			message("large", "old", toolResult("old", "bash", large)),
-			message("current", "root", assistant([pending])),
-		];
-		const source = await writeSource(root.path(), "original-session", entries, "source.jsonl", " \r\n");
-		const saved = entries.map(entry => `${JSON.stringify(entry)} \r\n`).join("");
-		let file: string;
-		let manager: SessionManager;
-		if (mode === "static") {
-			({ file, manager } = await fork(source, "fork", { repairInterruptedTail: true }));
-		} else {
-			manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, { suppressBreadcrumb: true });
-			const forked = await manager.fork();
-			if (!forked) throw new Error("expected a fork");
-			file = forked.newSessionFile;
-		}
-		try {
-			expect((await headerOf(file))?.parentSession).toBe("original-session");
-			const transcript = await Bun.file(file).text();
-			const headerEnd = transcript.indexOf("\n", transcript.indexOf("\n") + 1);
-			expect(transcript.startsWith(saved, headerEnd + 1)).toBe(true);
+	it.each(["static", "live"] as const)(
+		"preserves large historical records and remaps offsets on a %s fork",
+		async mode => {
+			using root = TempDir.createSync("omp-session-fork-bytes-");
+			const large = "🐈".repeat(550_000);
+			const pending = toolCall("live");
+			const entries = [
+				message("root", null, user("start")),
+				message("old", "root", assistant([toolCall("old")])),
+				message("large", "old", toolResult("old", "bash", large)),
+				message("current", "root", assistant([pending])),
+			];
+			const source = await writeSource(root.path(), "original-session", entries, "source.jsonl", " \r\n");
+			const saved = entries.map(entry => `${JSON.stringify(entry)} \r\n`).join("");
+			let file: string;
+			let manager: SessionManager;
 			if (mode === "static") {
-				expect(findToolResult(manager.getBranch(), pending.id).isError).toBe(true);
+				({ file, manager } = await fork(source, "fork", { repairInterruptedTail: true }));
 			} else {
-				expect(transcript.length).toBe(headerEnd + 1 + saved.length);
+				manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, {
+					suppressBreadcrumb: true,
+				});
+				const forked = await manager.fork();
+				if (!forked) throw new Error("expected a fork");
+				file = forked.newSessionFile;
 			}
-			await fs.unlink(source.sourceFile);
-			const historical = manager.getEntry("large");
-			const result = historical?.type === "message" ? historical.message : undefined;
-			const text = result?.role === "toolResult" ? result.content[0] : undefined;
-			expect(text?.type === "text" && text.text === large).toBe(true);
-			manager.appendCustomEntry("after-fork", { n: 1 });
-			await manager.flush();
-		} finally {
-			await manager.close();
-		}
-		expect((await loadHistory(file)).at(-1)).toMatchObject({ type: "custom", customType: "after-fork" });
-	});
+			try {
+				expect((await headerOf(file))?.parentSession).toBe("original-session");
+				const transcript = await Bun.file(file).text();
+				const headerEnd = transcript.indexOf("\n", transcript.indexOf("\n") + 1);
+				expect(transcript.startsWith(saved, headerEnd + 1)).toBe(true);
+				if (mode === "static") {
+					expect(findToolResult(manager.getBranch(), pending.id).isError).toBe(true);
+				} else {
+					expect(transcript.length).toBe(headerEnd + 1 + saved.length);
+				}
+				await fs.unlink(source.sourceFile);
+				const historical = manager.getEntry("large");
+				const result = historical?.type === "message" ? historical.message : undefined;
+				const text = result?.role === "toolResult" ? result.content[0] : undefined;
+				expect(text?.type === "text" && text.text === large).toBe(true);
+				manager.appendCustomEntry("after-fork", { n: 1 });
+				await manager.flush();
+			} finally {
+				await manager.close();
+			}
+			expect((await loadHistory(file)).at(-1)).toMatchObject({ type: "custom", customType: "after-fork" });
+		},
+	);
 
 	it("does not copy a different inode that replaced the live fork source", async () => {
 		using root = TempDir.createSync("omp-session-fork-replaced-");
 		const source = await writeSource(root.path(), "source-session", [message("root", null, user("old"))]);
-		const replacement = await writeSource(root.path(), "source-session", [message("root", null, user("new"))], "replacement.jsonl");
-		const manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, { suppressBreadcrumb: true });
+		const replacement = await writeSource(
+			root.path(),
+			"source-session",
+			[message("root", null, user("new"))],
+			"replacement.jsonl",
+		);
+		const manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, {
+			suppressBreadcrumb: true,
+		});
 		try {
 			await fs.rename(replacement.sourceFile, source.sourceFile);
 			const forked = await manager.fork();
