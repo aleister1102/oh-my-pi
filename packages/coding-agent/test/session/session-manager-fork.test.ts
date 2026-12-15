@@ -76,14 +76,20 @@ const toolResult = (toolCallId: string, toolName: string, text: string, details?
 });
 
 /** Write a session `<root>/sessions/<name>` whose header is `id` and cwd is `<root>/project`. */
-async function writeSource(root: string, id: string, entries: readonly Json[], name = "source.jsonl") {
+async function writeSource(
+	root: string,
+	id: string,
+	entries: readonly Json[],
+	name = "source.jsonl",
+	lineEnding = "\n",
+) {
 	const cwd = path.join(root, "project");
 	// A missing cwd makes the opened session fall back. Its forks then go to the agent dir's session store.
 	await fs.mkdir(cwd, { recursive: true });
 	const sessionDir = path.join(root, "sessions");
 	const sourceFile = path.join(sessionDir, name);
 	const header = { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd };
-	await Bun.write(sourceFile, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+	await Bun.write(sourceFile, [header, ...entries].map(line => JSON.stringify(line) + lineEnding).join(""));
 	return { root, cwd, sessionDir, sourceFile };
 }
 
@@ -649,72 +655,65 @@ describe("SessionManager.forkFrom", () => {
 	});
 });
 
-describe("fork copies of saved history", () => {
-	// A trailing space survives only a byte copy: serializing the entries again drops it.
-	const history = [
-		message("u1", null, user("first")),
-		message("a1", "u1", assistant([toolCall("call-1")])),
-		message("r1", "a1", toolResult("call-1", "bash", "done")),
-		message("a2", "r1", assistant([{ type: "text", text: "ok" }], "stop")),
-	];
-
-	async function writeSpacedSource(root: string, entries: readonly Json[]) {
-		const source = await writeSource(root, "spaced-parent", entries);
-		const header = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "spaced-parent",
-			timestamp,
-			cwd: source.cwd,
-		};
-		const body = entries.map(entry => `${JSON.stringify(entry)} \n`).join("");
-		await Bun.write(source.sourceFile, `${JSON.stringify(header)}\n${body}`);
-		return { ...source, body };
-	}
-
-	/** A session file's bytes after its title slot and header lines. */
-	async function entryBytes(file: string): Promise<string> {
-		const text = await Bun.file(file).text();
-		const lines = text.split("\n");
-		const headerAt = lines.findIndex(line => line.includes('"type":"session"'));
-		return lines.slice(headerAt + 1).join("\n");
-	}
-
-	it("keeps the source's entry lines byte for byte and appends after them", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-");
-		const source = await writeSpacedSource(tempDir.path(), history);
-		const { manager, file } = await fork(source, "copied");
-		expect(await entryBytes(file)).toBe(source.body);
-		manager.appendCustomEntry("after-fork", { n: 1 });
-		await manager.flush();
-		await manager.close();
-		const reopened = await loadHistory(file);
-		expect(reopened.map(entry => entry.id).slice(0, history.length)).toEqual(["u1", "a1", "r1", "a2"]);
-		expect(reopened.at(-1)).toMatchObject({ type: "custom", customType: "after-fork", parentId: "a2" });
+describe("forking saved entry bytes", () => {
+	it.each(["static", "live"] as const)("preserves large historical records and remaps offsets on a %s fork", async mode => {
+		using root = TempDir.createSync("omp-session-fork-bytes-");
+		const large = "🐈".repeat(550_000);
+		const pending = toolCall("live");
+		const entries = [
+			message("root", null, user("start")),
+			message("old", "root", assistant([toolCall("old")])),
+			message("large", "old", toolResult("old", "bash", large)),
+			message("current", "root", assistant([pending])),
+		];
+		const source = await writeSource(root.path(), "original-session", entries, "source.jsonl", " \r\n");
+		const saved = entries.map(entry => `${JSON.stringify(entry)} \r\n`).join("");
+		let file: string;
+		let manager: SessionManager;
+		if (mode === "static") {
+			({ file, manager } = await fork(source, "fork", { repairInterruptedTail: true }));
+		} else {
+			manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, { suppressBreadcrumb: true });
+			const forked = await manager.fork();
+			if (!forked) throw new Error("expected a fork");
+			file = forked.newSessionFile;
+		}
+		try {
+			expect((await headerOf(file))?.parentSession).toBe("original-session");
+			const transcript = await Bun.file(file).text();
+			const headerEnd = transcript.indexOf("\n", transcript.indexOf("\n") + 1);
+			expect(transcript.startsWith(saved, headerEnd + 1)).toBe(true);
+			if (mode === "static") {
+				expect(findToolResult(manager.getBranch(), pending.id).isError).toBe(true);
+			} else {
+				expect(transcript.length).toBe(headerEnd + 1 + saved.length);
+			}
+			await fs.unlink(source.sourceFile);
+			const historical = manager.getEntry("large");
+			const result = historical?.type === "message" ? historical.message : undefined;
+			const text = result?.role === "toolResult" ? result.content[0] : undefined;
+			expect(text?.type === "text" && text.text === large).toBe(true);
+			manager.appendCustomEntry("after-fork", { n: 1 });
+			await manager.flush();
+		} finally {
+			await manager.close();
+		}
+		expect((await loadHistory(file)).at(-1)).toMatchObject({ type: "custom", customType: "after-fork" });
 	});
 
-	it("copies an open session's saved lines on an in-session fork", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-live-");
-		const source = await writeSpacedSource(tempDir.path(), history);
-		const manager = await SessionManager.open(source.sourceFile, source.sessionDir);
-		const forked = await manager.fork();
-		if (!forked) throw new Error("expected a fork");
-		expect(await entryBytes(forked.newSessionFile)).toBe(source.body);
-		expect((await headerOf(forked.newSessionFile))?.parentSession).toBe("spaced-parent");
-		await manager.close();
-	});
-
-	it("serializes the repaired tail after the copied lines", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-tail-");
-		const pending = [message("u1", null, user("run it")), message("a1", "u1", assistant([toolCall("call-live")]))];
-		const source = await writeSpacedSource(tempDir.path(), pending);
-		const { file } = await fork(source, "repaired", { repairInterruptedTail: true });
-		const bytes = await entryBytes(file);
-		expect(bytes.startsWith(source.body)).toBe(true);
-		const tail = bytes.slice(source.body.length).split("\n").filter(Boolean);
-		expect(tail.length).toBeGreaterThan(0);
-		const branch = await loadHistory(file);
-		expect(findToolResult(branch, "call-live").isError).toBe(true);
-		expect(collectPendingToolCalls(branch)).toEqual([]);
+	it("does not copy a different inode that replaced the live fork source", async () => {
+		using root = TempDir.createSync("omp-session-fork-replaced-");
+		const source = await writeSource(root.path(), "source-session", [message("root", null, user("old"))]);
+		const replacement = await writeSource(root.path(), "source-session", [message("root", null, user("new"))], "replacement.jsonl");
+		const manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, { suppressBreadcrumb: true });
+		try {
+			await fs.rename(replacement.sourceFile, source.sourceFile);
+			const forked = await manager.fork();
+			if (!forked) throw new Error("expected a fork");
+			expect(await loadHistory(forked.newSessionFile)).toMatchObject([{ message: { content: "old" } }]);
+			expect(await loadHistory(source.sourceFile)).toMatchObject([{ message: { content: "new" } }]);
+		} finally {
+			await manager.close();
+		}
 	});
 });

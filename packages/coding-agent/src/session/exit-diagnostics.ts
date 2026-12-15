@@ -200,7 +200,7 @@ function scanBranchTail(entries: Iterable<SessionEntry>): BranchTail {
 	let snapshot: AgentMessage | undefined;
 	let snapshotIndex = -1;
 	let customPrompt = false;
-	let resetIndex = -1;
+	let afterReset = false;
 	let previousAssistant: AssistantMessage | undefined;
 	let exit: SessionExitData | undefined;
 	let exitIndex = -1;
@@ -209,7 +209,7 @@ function scanBranchTail(entries: Iterable<SessionEntry>): BranchTail {
 	for (const entry of entries) {
 		index++;
 		if (entry.type === "reset_boundary") {
-			resetIndex = index;
+			afterReset = true;
 			snapshot = undefined;
 			customPrompt = false;
 			tail = undefined;
@@ -241,7 +241,7 @@ function scanBranchTail(entries: Iterable<SessionEntry>): BranchTail {
 		}
 	}
 	const finished = tail?.role === "assistant" && tail.stopReason === "stop";
-	if (snapshot && (customPrompt || (!finished && (resetIndex === -1 || tailIndex > resetIndex)))) {
+	if (snapshot && (customPrompt || (!finished && (!afterReset || tail !== undefined)))) {
 		tail = snapshot;
 		tailIndex = snapshotIndex;
 	}
@@ -567,6 +567,24 @@ export function collectPendingToolCalls(entries: Iterable<SessionEntry>): Pendin
 	return [...pending.values()].map(({ key: _key, ...toolCall }) => toolCall);
 }
 
+/** Scan only the active branch suffix that can contribute pending tool calls. */
+export function scanBranchPendingToolCalls(manager: SessionManager): {
+	hasAssistant: boolean;
+	pendingToolCalls: PendingToolCallDiagnostic[];
+} {
+	const start = manager.findLastBranchEntry(entry => entry.messageRole === "assistant" || entry.type === "reset_boundary");
+	const assistant = start?.type === "message" ? start : undefined;
+	function* relevantEntries(): IterableIterator<SessionEntry> {
+		// Each assistant clears the pending set, so earlier payloads cannot affect it.
+		if (assistant) yield assistant;
+		yield* manager.iterateBranchMatching(
+			entry => entry.messageRole === "toolResult" || entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE,
+			start?.id,
+		);
+	}
+	return { hasAssistant: assistant !== undefined, pendingToolCalls: collectPendingToolCalls(relevantEntries()) };
+}
+
 function appendArgumentSummary(parts: string[], args: unknown): void {
 	if (!isObject(args)) return;
 	const command = args.command;
@@ -586,8 +604,9 @@ function formatPendingToolCall(call: PendingToolCallDiagnostic): string {
 }
 
 /** Builds the resume warning shown when a prior branch ended mid-tool-call. */
-export function describePendingToolCalls(entries: Iterable<SessionEntry>): string | undefined {
-	const pending = collectPendingToolCalls(entries);
+export function describePendingToolCalls(source: Iterable<SessionEntry> | SessionManager): string | undefined {
+	const pending =
+		Symbol.iterator in source ? collectPendingToolCalls(source) : scanBranchPendingToolCalls(source).pendingToolCalls;
 	if (pending.length === 0) return undefined;
 	const formatted = pending.map(formatPendingToolCall).join(", ");
 	const noun = pending.length === 1 ? "tool call" : "tool calls";

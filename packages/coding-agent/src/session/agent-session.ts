@@ -474,7 +474,6 @@ import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
-	collectPendingToolCalls,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
@@ -484,6 +483,7 @@ import {
 	lastBatchStarted,
 	recordSessionActivation,
 	restoreTerminatedBashJobs,
+	scanBranchPendingToolCalls,
 	SESSION_EXIT_CUSTOM_TYPE,
 	type SessionExitData,
 	summarizeToolArguments,
@@ -5179,17 +5179,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
 		if (this.#exitRecorded) return;
 		this.#exitRecorded = true;
-		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.iterateBranch());
-		if (pendingToolCalls.length === 0) {
-			let hasAssistant = false;
-			for (const entry of this.sessionManager.iterateBranch("message")) {
-				if (entry.type === "message" && entry.message.role === "assistant") {
-					hasAssistant = true;
-					break;
-				}
-			}
-			if (!hasAssistant) return;
-		}
+		const { hasAssistant, pendingToolCalls } = scanBranchPendingToolCalls(this.sessionManager);
+		if (!hasAssistant && pendingToolCalls.length === 0) return;
 		// Another live process owns the session, so this process wrote nothing to
 		// it (its first write would have moved it to a sibling it owns). Writing
 		// the marker would fork the conversation into an "open-elsewhere" copy
