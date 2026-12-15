@@ -553,10 +553,10 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 export function collectPendingToolCalls(entries: Iterable<SessionEntry>): PendingToolCallDiagnostic[] {
 	const pending = new Map<string, PendingToolCallRecord>();
 	for (const entry of entries) {
-        if (entry.type === "reset_boundary") {
-            pending.clear();
-            continue;
-        }
+		if (entry.type === "reset_boundary") {
+			pending.clear();
+			continue;
+		}
 		if (entry.type === "message") {
 			applyMessageEntry(pending, entry.message);
 			continue;
@@ -572,7 +572,9 @@ export function scanBranchPendingToolCalls(manager: SessionManager): {
 	hasAssistant: boolean;
 	pendingToolCalls: PendingToolCallDiagnostic[];
 } {
-	const start = manager.findLastBranchEntry(entry => entry.messageRole === "assistant" || entry.type === "reset_boundary");
+	const start = manager.findLastBranchEntry(
+		entry => entry.messageRole === "assistant" || entry.type === "reset_boundary",
+	);
 	const assistant = start?.type === "message" ? start : undefined;
 	function* relevantEntries(): IterableIterator<SessionEntry> {
 		// Each assistant clears the pending set, so earlier payloads cannot affect it.
@@ -582,7 +584,16 @@ export function scanBranchPendingToolCalls(manager: SessionManager): {
 			start?.id,
 		);
 	}
-	return { hasAssistant: assistant !== undefined, pendingToolCalls: collectPendingToolCalls(relevantEntries()) };
+	let hasAssistant = assistant !== undefined;
+	if (start?.type === "reset_boundary") {
+		// /clear ends pending-tool recovery, but does not make this an unused journal.
+		for (const entry of manager.iterateBranchMetadata()) {
+			if (entry.messageRole !== "assistant") continue;
+			hasAssistant = true;
+			break;
+		}
+	}
+	return { hasAssistant, pendingToolCalls: collectPendingToolCalls(relevantEntries()) };
 }
 
 function appendArgumentSummary(parts: string[], args: unknown): void {
