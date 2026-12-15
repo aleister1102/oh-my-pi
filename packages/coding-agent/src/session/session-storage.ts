@@ -638,10 +638,15 @@ async function* forkBodyChunks(lines: readonly string[], range: SessionFileRange
 	};
 	await checkSource();
 	const buffer = Buffer.allocUnsafe(Math.min(range.length, LINE_STREAM_CHUNK));
-	for (let copied = 0; copied < range.length; ) {
+	for (let copied = 0; copied < range.length;) {
 		let bytesRead: number;
 		try {
-			({ bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, range.length - copied), range.offset + copied));
+			({ bytesRead } = await source.read(
+				buffer,
+				0,
+				Math.min(buffer.length, range.length - copied),
+				range.offset + copied,
+			));
 		} catch (error) {
 			throw new SessionCopySourceChangedError("Cannot read the fork source", { cause: error });
 		}
@@ -725,7 +730,11 @@ async function writeLinesToFile(target: string, lines: readonly string[]): Promi
 				while (next < lines.length && typeof written === "number") {
 					const line = lines[next++];
 					let chunk = line;
-					while (chunk.length < LINE_STREAM_CHUNK && next < lines.length && lines[next].length < LINE_STREAM_CHUNK) {
+					while (
+						chunk.length < LINE_STREAM_CHUNK &&
+						next < lines.length &&
+						lines[next].length < LINE_STREAM_CHUNK
+					) {
 						chunk += lines[next++];
 					}
 					written = sink.write(chunk);
@@ -926,11 +935,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * subclass or spy that intercepts {@link writeTextAtomic} still sees every
 	 * full rewrite: the lines are then joined and routed through it.
 	 */
-	async writeLinesAtomic(
-		fpath: string,
-		lines: readonly string[],
-		options?: WriteTextAtomicOptions,
-	): Promise<void> {
+	async writeLinesAtomic(fpath: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void> {
 		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
 			return this.writeTextAtomic(fpath, lines.join(""), options);
 		}

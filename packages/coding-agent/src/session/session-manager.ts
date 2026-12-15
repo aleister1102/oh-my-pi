@@ -2395,7 +2395,9 @@ export class SessionManager {
 				const entry = this.#index.retainedEntry(id) ?? snapshotEntry?.deref();
 				const changed =
 					this.#index.revision(id) !== revision ||
-					(line !== undefined && entry !== undefined && readColdTransiently(() => this.#lineFor(entry)) !== body.lines[line]);
+					(line !== undefined &&
+						entry !== undefined &&
+						readColdTransiently(() => this.#lineFor(entry)) !== body.lines[line]);
 				this.#index.setPosition(id, offset, length, changed ? -1 : revision, changed ? entry : undefined);
 				if (changed && this.#atomicRewriteFenceEpoch !== null) this.#atomicRewriteDirty = true;
 			}
@@ -5133,7 +5135,8 @@ export class SessionManager {
 	 * malformed role selectors and thinking levels dropped.
 	 */
 	getModelPreset(): SessionModelPreset | null | undefined {
-		const entry = this.getBranch().findLast(
+		const entry = this.findLastBranchEntry(
+			metadata => metadata.type === "model_preset",
 			candidate =>
 				candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string"),
 		);
@@ -6170,7 +6173,9 @@ export class SessionManager {
 				return;
 			}
 		}
-		const assistant = this.findLastBranchEntry(entry => entry.messageRole === "assistant" || entry.type === "reset_boundary");
+		const assistant = this.findLastBranchEntry(
+			entry => entry.messageRole === "assistant" || entry.type === "reset_boundary",
+		);
 		if (!assistant || assistant.type === "reset_boundary") return;
 		const suffix = this.iterateBranchMatching(
 			entry => entry.messageRole === "toolResult" || entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE,

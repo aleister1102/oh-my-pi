@@ -20,10 +20,11 @@ async function writeJournal(file: string, cwd: string): Promise<void> {
 	const writer = Bun.file(file).writer();
 	const write = (entry: unknown) => writer.write(`${JSON.stringify(entry)}\n`);
 	write({ type: "session", version: 3, id: "heap-resume", timestamp, cwd });
+	write({ type: "model_preset", id: "preset", parentId: null, timestamp, preset: "saved-startup-preset" });
 	write({
 		type: "message",
 		id: "root",
-		parentId: null,
+		parentId: "preset",
 		timestamp,
 		message: { role: "user", content: "original request", timestamp: 1 },
 	});
@@ -84,8 +85,8 @@ function readHistoricalPayloads(session: SessionManager): number {
 	}
 	// Both explicit history consumers must let go of their full-object result
 	// when the consumer frame returns, rather than installing a strong cache.
-	assert.equal(session.getBranch(`result-${RESULT_COUNT - 1}`).length, RESULT_COUNT + 1);
-	assert.equal(session.getTree()[0].entry.id, "root");
+	assert.equal(session.getBranch(`result-${RESULT_COUNT - 1}`).length, RESULT_COUNT + 2);
+	assert.equal(session.getTree()[0].entry.id, "preset");
 	return RESULT_COUNT;
 }
 
@@ -94,6 +95,7 @@ const file = path.join(dir.path(), "session.jsonl");
 await writeJournal(file, dir.path());
 const fixtureBytes = Bun.file(file).size;
 const baseline = await liveBytes();
+const baselinePeakRss = process.resourceUsage().maxRSS * 1024;
 const session = await SessionManager.open(file, dir.path(), undefined, {
 	throwIfMissing: true,
 	suppressBreadcrumb: true,
@@ -103,6 +105,8 @@ try {
 	assert.deepEqual(session.getInjectedTtsrRules(), []);
 	assert.equal(session.getCredentialPins().size, 0);
 	assert.equal(session.getLastModelChangeRole(), undefined);
+	assert.deepEqual(session.getModelPreset(), { preset: "saved-startup-preset" });
+	const peakAfterStartupBytes = process.resourceUsage().maxRSS * 1024 - baselinePeakRss;
 	const retainedAfterOpenBytes = Math.max(0, (await liveBytes()) - baseline);
 	const contextResultCount = context.messages.filter(message => message.role === "toolResult").length;
 	assert.equal(contextResultCount, mode === "compacted" ? 0 : RESULT_COUNT);
@@ -121,6 +125,7 @@ try {
 			fixtureBytes,
 			payloadBytes: RESULT_COUNT * RESULT_BYTES,
 			resultCount: RESULT_COUNT,
+			peakAfterStartupBytes,
 			retainedAfterOpenBytes,
 			retainedAfterDemandBytes,
 			exactDemandCount,
