@@ -47,6 +47,9 @@
 ### Removed
 
 - Removed the `out://` mid-turn reply channel and its `out.enabled` setting. The agent now replies in its final message.
+### Fixed
+
+- Forking a session now preserves large historical tool results when it can copy the saved entries unchanged.
 
 ## [19.6.0] - 2026-12-12
 
