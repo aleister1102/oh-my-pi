@@ -256,12 +256,34 @@ describe("session exit diagnostics", () => {
 		const sm = SessionManager.inMemory();
 		sm.appendMessage({ ...pendingAssistant, stopReason: "stop" });
 		expect(collectPendingToolCalls(sm.getBranch())).toMatchObject([PENDING]);
-		expect(describePendingToolCalls(sm.getBranch())).toContain("bun run check:ts");
+		expect(describePendingToolCalls(sm)).toContain("bun run check:ts");
 
 		sm.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, { ...PENDING, startedAt: new Date().toISOString() });
 		sm.appendMessage(toolResult("toolu_repro", "bash", "ok"));
 		expect(collectPendingToolCalls(sm.getBranch())).toEqual([]);
-		expect(describePendingToolCalls(sm.getBranch())).toBeUndefined();
+		expect(describePendingToolCalls(sm)).toBeUndefined();
+	});
+
+	it("derives the warning without reading superseded assistant content", () => {
+		const sm = turn({ ...pendingAssistant });
+		const superseded = sm.getBranch().at(-1);
+		if (superseded?.type !== "message") throw new Error("Expected the earlier assistant");
+		sm.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, { toolCallId: "old", toolName: "grep" });
+		sm.appendMessage(pendingAssistant);
+		Object.defineProperty(superseded.message, "content", {
+			get: () => {
+				throw new Error("Superseded assistant content is unavailable");
+			},
+		});
+
+		const warning = describePendingToolCalls(sm);
+		expect(warning).toContain("1 tool call remained pending: bash toolu_repro command `bun run check:ts`");
+	});
+
+	it("warns about a marker-only tool call on branches without an assistant", () => {
+		const sm = turn(null);
+		sm.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, PENDING);
+		expect(describePendingToolCalls(sm)).toContain("bash toolu_repro command `bun run check:ts`");
 	});
 
 	it("does not restore pending tool calls, exits, or background bash jobs from before /clear", async () => {
@@ -278,7 +300,7 @@ describe("session exit diagnostics", () => {
 
 		const cleared = sm.getBranch();
 		expect(hasRestorableTurn(cleared)).toBe(false);
-		expect(describePendingToolCalls(cleared)).toBeUndefined();
+		expect(describePendingToolCalls(sm)).toBeUndefined();
 		expect(createInterruptedToolResults(cleared, "fork")).toEqual([]);
 		expect(createInterruptedTurnAbortMessage(cleared)).toBeUndefined();
 
