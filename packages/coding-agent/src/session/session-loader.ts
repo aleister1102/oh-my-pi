@@ -45,7 +45,12 @@ import {
 } from "./session-entries";
 import { generateId, migrateToCurrentVersion, migrateV1SessionEntry } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
+import {
+	customSessionStorage,
+	FileSessionStorage,
+	sameSessionFileSnapshot,
+	type SessionStorage,
+} from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
 import {
@@ -146,7 +151,7 @@ export interface VisitEntriesFromFileStreamOptions {
 	 */
 	onBytesConsumed?: (bytes: number) => void;
 	/** Physical UTF-8 byte range of each valid record (including its newline, when present). */
-	onEntryPosition?: (entry: FileEntry, offset: number, length: number) => void;
+	onEntryPosition?: (entry: FileEntry, offset: number, length: number, singleLine: boolean) => void;
 	/** Borrow an already-open source so scanning and indexed reads share one inode. */
 	sourceFd?: number;
 }
@@ -251,7 +256,7 @@ export async function visitEntriesFromFileStream(
 	const yieldEveryBytes = Math.max(0, options.yieldEveryBytes ?? STREAM_YIELD_BYTES);
 	const yieldEveryEntries = Math.max(0, options.yieldEveryEntries ?? STREAM_YIELD_ENTRIES);
 	const sink = new ConcatSink();
-	const decoder = new TextDecoder();
+	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 	const yieldToMacrotask = (nextParse = 0): Promise<void> | undefined => {
 		const bytesReady = yieldEveryBytes === 0 || bytesSinceYield < yieldEveryBytes;
@@ -275,12 +280,12 @@ export async function visitEntriesFromFileStream(
 		const view = sink.flush();
 		if (!view) return;
 		let consumed = 0;
-		const emit = (entry: FileEntry, start: number, end: number): void => {
+		const emit = (entry: FileEntry, start: number, end: number, singleLine = false): void => {
 			if (!sawFirstEntry) {
 				sawFirstEntry = true;
 				applyTitleSlot(entry, titleSlot);
 			}
-			options.onEntryPosition?.(entry, offset + start, Math.min(end - start, sourceBytes - offset - start));
+			options.onEntryPosition?.(entry, offset + start, Math.min(end - start, sourceBytes - offset - start), singleLine);
 			stopped = visit(entry) === false;
 			recordsSeen++;
 			entriesSinceYield++;
@@ -309,7 +314,8 @@ export async function visitEntriesFromFileStream(
 			const pause = yieldToMacrotask(lineBytes);
 			if (pause) await pause;
 			parseWorkSinceYield += lineBytes;
-			const firstLine = decoder.decode(view.subarray(start, firstNewline)).trim();
+			const decodedLine = decoder.decode(view.subarray(start, firstNewline));
+			const firstLine = decodedLine.trim();
 			if (!sawFirstLine) {
 				sawFirstLine = true;
 				const slot = firstLine ? parseTitleSlotLine(firstLine) : undefined;
@@ -324,12 +330,20 @@ export async function visitEntriesFromFileStream(
 				continue;
 			}
 			let lineEntry: FileEntry | undefined;
+			let directlyReadable = true;
 			try {
-				lineEntry = JSON.parse(firstLine) as FileEntry;
-			} catch {}
+				lineEntry = JSON.parse(decodedLine) as FileEntry;
+			} catch {
+				directlyReadable = false;
+				if (decodedLine !== firstLine) {
+					try {
+						lineEntry = JSON.parse(firstLine) as FileEntry;
+					} catch {}
+				}
+			}
 			if (lineEntry) {
 				consumed = firstNewline + 1;
-				emit(lineEntry, start, consumed);
+				emit(lineEntry, start, consumed, directlyReadable);
 				continue;
 			}
 			let recordEnd = firstNewline;
@@ -598,7 +612,7 @@ export async function visitSessionFileForResume(
 	filePath: string,
 	visit: (entry: SessionEntry, position: PositionedSessionEntry) => void,
 	options: LoadSessionOptions = {},
-): Promise<SessionLoadResult & { migrated: boolean; sourceFd?: number }> {
+): Promise<SessionLoadResult & { migrated: boolean; sourceFd?: number; copySnapshot?: fs.BigIntStats }> {
 	let sourceFd: number;
 	try {
 		sourceFd = fs.openSync(filePath, "r");
@@ -615,6 +629,9 @@ export async function visitSessionFileForResume(
 	}
 	let transferred = false;
 	try {
+		const snapshot = fs.fstatSync(sourceFd, { bigint: true });
+		let copyable = true;
+		let entryEnd = 0;
 		let header: SessionHeader | undefined;
 		let version = CURRENT_SESSION_VERSION;
 		let malformedRecords = 0;
@@ -635,7 +652,9 @@ export async function visitSessionFileForResume(
 			onMalformedRecord: () => {
 				malformedRecords++;
 			},
-			onEntryPosition: (entry, offset, length) => {
+			onEntryPosition: (entry, offset, length, singleLine) => {
+				if (!singleLine || (header && offset !== entryEnd)) copyable = false;
+				entryEnd = offset + length;
 				if (!header) {
 					if (!isValidSessionHeader(entry)) {
 						invalidHeader = true;
@@ -644,12 +663,14 @@ export async function visitSessionFileForResume(
 					header = entry;
 					version = header.version ?? 1;
 					header.version = Math.max(version, CURRENT_SESSION_VERSION);
+					if (version !== CURRENT_SESSION_VERSION) copyable = false;
 					migrated = version < CURRENT_SESSION_VERSION;
 					return;
 				}
 				const arrayIndex = legacyIds.length;
 				rawIds.push(entry.type === "session" ? undefined : entry.id);
 				if (entry.type === "session") {
+					copyable = false;
 					legacyIds.push(undefined);
 					return;
 				}
@@ -666,12 +687,23 @@ export async function visitSessionFileForResume(
 						target === arrayIndex ? id : target === undefined ? undefined : legacyIds[target],
 					);
 				}
+				if (typeof entry.id !== "string" || !entry.id || ids.has(entry.id)) copyable = false;
 				legacyIds.push(entry.id);
 				ids.add(entry.id);
 				parentId = entry.id;
-				migrateToCurrentVersion([{ ...header, version: Math.max(version, 2) }, entry]);
+				if (migrateToCurrentVersion([{ ...header, version: Math.max(version, 2) }, entry])) copyable = false;
+				if (copyable && repairTruncatedSnapcompactFrames(entry)) copyable = false;
 				if (entry.type === "message" && entry.message.role === "assistant") {
 					const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
+					// A missing externalized Cursor record can invalidate the whole provider payload at load.
+					const payload = entry.message.providerPayload;
+					if (
+						payload?.type === "cursorHistory" &&
+						Array.isArray(payload.records) &&
+						payload.records.some(record => typeof record === "string" && isBlobRef(record))
+					) {
+						copyable = false;
+					}
 					if (sanitized !== entry.message) {
 						entry.message = sanitized;
 						migrated = true;
@@ -692,9 +724,17 @@ export async function visitSessionFileForResume(
 		for (const { position, target } of forwardReferences) {
 			if (rawIds[target] !== undefined) position.firstKeptEntryId = rawIds[target];
 		}
+		let copySnapshot: fs.BigIntStats | undefined;
 		if (sourceSize > 0 && header && !invalidHeader) {
 			const lastByte = Buffer.allocUnsafe(1);
 			if (fs.readSync(sourceFd, lastByte, 0, 1, sourceSize - 1) === 1 && lastByte[0] !== 0x0a) migrated = true;
+			if (copyable && !migrated && malformedRecords === 0 && entryEnd === sourceSize && snapshot.size === BigInt(sourceSize)) {
+				try {
+					if (sameSessionFileSnapshot(snapshot, fs.fstatSync(sourceFd, { bigint: true }))) copySnapshot = snapshot;
+				} catch {
+					// The bytes were loaded, but a fork must fall back without a trusted source stamp.
+				}
+			}
 			transferred = true;
 		}
 		return {
@@ -703,6 +743,7 @@ export async function visitSessionFileForResume(
 			malformedRecords,
 			sourceSize,
 			sourceFd: transferred ? sourceFd : undefined,
+			copySnapshot,
 			invalidHeader: invalidHeader || (!header && malformedRecords > 0),
 			migrated,
 		};
@@ -870,20 +911,21 @@ function containsBlobRef(value: unknown): boolean {
  * those archives from their retained source text so an already-wedged session
  * resumes as text instead of sending malformed image data to the provider.
  */
-function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
-	if (entry.type !== "compaction") return;
+function repairTruncatedSnapcompactFrames(entry: FileEntry): boolean {
+	if (entry.type !== "compaction") return false;
 	const archive = snapcompact.getPreservedArchive(entry.preserveData);
-	if (!archive?.frames.some(frame => isPersistenceTruncatedString(frame.data))) return;
+	if (!archive?.frames.some(frame => isPersistenceTruncatedString(frame.data))) return false;
 	const slot = entry.preserveData?.[snapcompact.PRESERVE_KEY];
-	if (typeof slot !== "object" || slot === null) return;
+	if (typeof slot !== "object" || slot === null) return false;
 
 	if (archive.text) {
 		Object.assign(slot, { frames: [], textHead: archive.text, textTail: "" });
-		return;
+		return true;
 	}
 	Object.assign(slot, {
 		frames: archive.frames.filter(frame => !isPersistenceTruncatedString(frame.data)),
 	});
+	return true;
 }
 
 function blobRefSites(values: readonly unknown[]): BlobRefSite[] {

@@ -199,7 +199,7 @@ export interface SessionStorage {
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?(path: string, lines: readonly SessionLine[], options?: SessionStorageWriteOptions): void;
+	writeLinesSync?(path: string, lines: readonly string[], options?: SessionStorageWriteOptions): void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -231,7 +231,7 @@ export interface SessionStorage {
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?(path: string, lines: readonly SessionLine[], options?: WriteTextAtomicOptions): Promise<void>;
+	writeLinesAtomic?(path: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
 	/**
@@ -602,46 +602,96 @@ function withPublishLease<T>(profile: string, target: string, operation: () => T
 	}
 }
 
-/**
- * One piece of a streamed session body: a JSONL line, or a byte run of whole lines copied from
- * another session file as they are.
- */
-export type SessionLine = string | Uint8Array;
-
-const lineDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
-
-/** The concatenation of `lines` as one string, for backends that take whole text. */
-export function joinSessionLines(lines: readonly SessionLine[]): string {
-	let text = "";
-	for (const line of lines) text += typeof line === "string" ? line : lineDecoder.decode(line);
-	return text;
+/** A validated entry run in a particular snapshot of a file-backed journal. */
+export interface SessionFileRange {
+	path: string;
+	stat: fs.BigIntStats;
+	offset: number;
+	length: number;
 }
 
-/** Approximate size (UTF-16 units) buffered per staging-file write when streaming a body. */
+export function sameSessionFileSnapshot(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+	return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+/** The source could not be copied safely; retry from the in-memory journal. */
+export class SessionCopySourceChangedError extends Error {}
+
+/** Approximate size (UTF-16 units) buffered per staging-file write. */
 const LINE_STREAM_CHUNK = 1 << 20;
 
-/**
- * Whether `line` is written on its own: a byte run, or a string at least a chunk long, which joining
- * with its neighbors would only copy.
- */
-function writesAlone(line: SessionLine): boolean {
-	return typeof line !== "string" || line.length >= LINE_STREAM_CHUNK;
+/** Insert the original entry bytes after the new title slot and header. */
+async function* forkBodyChunks(lines: readonly string[], range: SessionFileRange): AsyncGenerator<Buffer> {
+	for (const line of lines.slice(0, 2)) yield Buffer.from(line);
+	const openSource = async () => {
+		try {
+			return await fs.promises.open(range.path, "r");
+		} catch (error) {
+			throw new SessionCopySourceChangedError("Cannot reopen the fork source", { cause: error });
+		}
+	};
+	await using source = await openSource();
+	const checkSource = async () => {
+		if (!sameSessionFileSnapshot(range.stat, await source.stat({ bigint: true }))) {
+			throw new SessionCopySourceChangedError("The fork source changed");
+		}
+	};
+	await checkSource();
+	const buffer = Buffer.allocUnsafe(Math.min(range.length, LINE_STREAM_CHUNK));
+	for (let copied = 0; copied < range.length; ) {
+		let bytesRead: number;
+		try {
+			({ bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, range.length - copied), range.offset + copied));
+		} catch (error) {
+			throw new SessionCopySourceChangedError("Cannot read the fork source", { cause: error });
+		}
+		if (bytesRead === 0) throw new SessionCopySourceChangedError("The fork source was truncated");
+		copied += bytesRead;
+		yield buffer.subarray(0, bytesRead);
+	}
+	await checkSource();
+	for (const line of lines.slice(2)) yield Buffer.from(line);
+}
+
+/** Rare readback after a fork publish was superseded or failed to acknowledge. */
+export async function matchesSessionForkBody(
+	target: string,
+	lines: readonly string[],
+	range: SessionFileRange,
+	size: number,
+): Promise<boolean> {
+	await using file = await fs.promises.open(target, "r");
+	if ((await file.stat()).size !== size) return false;
+	let offset = 0;
+	let actual = Buffer.allocUnsafe(Math.min(size, LINE_STREAM_CHUNK));
+	for await (const expected of forkBodyChunks(lines, range)) {
+		if (actual.length < expected.length) actual = Buffer.allocUnsafe(expected.length);
+		let read = 0;
+		while (read < expected.length) {
+			const { bytesRead } = await file.read(actual, read, expected.length - read, offset + read);
+			if (bytesRead === 0) return false;
+			read += bytesRead;
+		}
+		if (!expected.equals(actual.subarray(0, expected.length))) return false;
+		offset += read;
+	}
+	return offset === size;
 }
 
 /**
  * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
  * Runs as the `session.rewrite` loop phase.
  */
-function writeLinesToFileSync(target: string, lines: readonly SessionLine[]): void {
+function writeLinesToFileSync(target: string, lines: readonly string[]): void {
 	withLoopPhase("session.rewrite", () => {
 		const fd = fs.openSync(target, "w");
 		try {
 			let chunk = "";
 			for (const line of lines) {
-				if (writesAlone(line)) {
+				if (line.length >= LINE_STREAM_CHUNK) {
 					if (chunk.length > 0) fs.writeFileSync(fd, chunk);
-					chunk = "";
 					fs.writeFileSync(fd, line);
+					chunk = "";
 					continue;
 				}
 				chunk += line;
@@ -664,7 +714,7 @@ function writeLinesToFileSync(target: string, lines: readonly SessionLine[]): vo
  * A file sink flushes synchronously once its buffer fills, so each run of
  * writes between backpressure waits is a `session.rewrite` loop phase.
  */
-async function writeLinesToFile(target: string, lines: readonly SessionLine[]): Promise<void> {
+async function writeLinesToFile(target: string, lines: readonly string[]): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
 		let next = 0;
@@ -674,12 +724,8 @@ async function writeLinesToFile(target: string, lines: readonly SessionLine[]): 
 			try {
 				while (next < lines.length && typeof written === "number") {
 					const line = lines[next++];
-					if (typeof line !== "string" || line.length >= LINE_STREAM_CHUNK) {
-						written = sink.write(line);
-						continue;
-					}
 					let chunk = line;
-					while (next < lines.length && chunk.length < LINE_STREAM_CHUNK && !writesAlone(lines[next])) {
+					while (chunk.length < LINE_STREAM_CHUNK && next < lines.length && lines[next].length < LINE_STREAM_CHUNK) {
 						chunk += lines[next++];
 					}
 					written = sink.write(chunk);
@@ -744,9 +790,9 @@ export class FileSessionStorage implements SessionStorage {
 	 * spy that intercepts {@link writeTextSync} still sees every full rewrite:
 	 * the lines are then joined and routed through it.
 	 */
-	writeLinesSync(fpath: string, lines: readonly SessionLine[], options?: SessionStorageWriteOptions): void {
+	writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
 		if (this.writeTextSync !== FileSessionStorage.prototype.writeTextSync) {
-			this.writeTextSync(fpath, joinSessionLines(lines), options);
+			this.writeTextSync(fpath, lines.join(""), options);
 			return;
 		}
 		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
@@ -882,13 +928,43 @@ export class FileSessionStorage implements SessionStorage {
 	 */
 	async writeLinesAtomic(
 		fpath: string,
-		lines: readonly SessionLine[],
+		lines: readonly string[],
 		options?: WriteTextAtomicOptions,
 	): Promise<void> {
 		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
-			return this.writeTextAtomic(fpath, joinSessionLines(lines), options);
+			return this.writeTextAtomic(fpath, lines.join(""), options);
 		}
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
+	}
+
+	/** Publish a fork with a bounded, validated copy of the source's entry range. */
+	async writeForkLinesAtomic(
+		fpath: string,
+		lines: readonly string[],
+		range: SessionFileRange,
+		options: WriteTextAtomicOptions,
+	): Promise<void> {
+		await this.#publishAtomic(
+			fpath,
+			async tempPath => {
+				const sink = Bun.file(tempPath).writer({ highWaterMark: LINE_STREAM_CHUNK });
+				try {
+					for await (const bytes of forkBodyChunks(lines, range)) {
+						const written = sink.write(bytes);
+						if (typeof written !== "number") await written;
+					}
+				} catch (error) {
+					try {
+						await sink.end();
+					} catch {
+						// Do not replace the original failure.
+					}
+					throw error;
+				}
+				await sink.end();
+			},
+			options,
+		);
 	}
 
 	/** Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. */
