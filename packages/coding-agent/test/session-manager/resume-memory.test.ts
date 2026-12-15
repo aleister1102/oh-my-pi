@@ -145,6 +145,7 @@ interface HeapProbeResult {
 	fixtureBytes: number;
 	payloadBytes: number;
 	resultCount: number;
+	peakAfterStartupBytes: number;
 	retainedAfterOpenBytes: number;
 	retainedAfterDemandBytes: number;
 	exactDemandCount: number;
@@ -941,6 +942,8 @@ describe("bounded resume memory", () => {
 		expect(result.resultCount).toBe(64);
 		expect(result.contextResultCount).toBe(0);
 		expect(result.exactDemandCount).toBe(64);
+		// A full-branch read in a startup getter can drop those payloads before the GC check.
+		expect(result.peakAfterStartupBytes, evidence).toBeLessThan(96 * MiB);
 		// An index plus a tiny context has ample headroom; retaining even one
 		// quarter of the old 128 MiB payload violates this bound.
 		expect(result.retainedAfterOpenBytes, evidence).toBeLessThan(32 * MiB);
