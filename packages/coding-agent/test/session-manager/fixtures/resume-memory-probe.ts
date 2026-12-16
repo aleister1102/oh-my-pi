@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { bareSessionOptions } from "../../helpers/sdk-bare-session";
 
 const MiB = 1024 * 1024;
 const RESULT_COUNT = 64;
@@ -63,6 +71,14 @@ async function writeJournal(file: string, cwd: string): Promise<void> {
 			summary: "old results summarized",
 			tokensBefore: 100000,
 		});
+		write({
+			type: "custom",
+			customType: SESSION_EXIT_CUSTOM_TYPE,
+			id: "exit",
+			parentId: "compact",
+			timestamp,
+			data: { reason: "dispose", kind: "normal", recordedAt: timestamp },
+		});
 	}
 	await writer.end();
 }
@@ -100,12 +116,28 @@ const session = await SessionManager.open(file, dir.path(), undefined, {
 	throwIfMissing: true,
 	suppressBreadcrumb: true,
 });
+const authStorage = await AuthStorage.create(":memory:");
+let agentSession: AgentSession | undefined;
 try {
 	const context = session.buildSessionContext();
 	assert.deepEqual(session.getInjectedTtsrRules(), []);
 	assert.equal(session.getCredentialPins().size, 0);
 	assert.equal(session.getLastModelChangeRole(), undefined);
 	assert.deepEqual(session.getModelPreset(), { preset: "saved-startup-preset" });
+	if (mode === "compacted") {
+		// Exercise the actual resume path: restoring a prompt head and detecting
+		// work-pool sessions must not decode the compacted-away tool outputs.
+		({ session: agentSession } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd: dir.path(),
+			agentDir: path.join(dir.path(), "agent"),
+			modelRegistry: new ModelRegistry(authStorage),
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			sessionManager: session,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+		}));
+		assert.deepEqual(agentSession.messages, context.messages);
+	}
 	const peakAfterStartupBytes = process.resourceUsage().maxRSS * 1024 - baselinePeakRss;
 	const retainedAfterOpenBytes = Math.max(0, (await liveBytes()) - baseline);
 	const contextResultCount = context.messages.filter(message => message.role === "toolResult").length;
@@ -133,5 +165,7 @@ try {
 		}),
 	);
 } finally {
+	await agentSession?.dispose();
+	authStorage.close();
 	await session.close();
 }
