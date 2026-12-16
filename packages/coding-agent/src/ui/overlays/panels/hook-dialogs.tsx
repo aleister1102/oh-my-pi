@@ -505,7 +505,11 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 					onPaste={paste => pasteImages(paste.text)}
 					placeholder={() => (line().text === "" ? [{ t: placeholder }] : undefined)}
 					onEdit={event => {
-						assist.edit(event, applyFieldEdit, !provider || extractAtFilePrefix(position(untrack(line)).before) === null);
+						assist.edit(
+							event,
+							applyFieldEdit,
+							!provider || extractAtFilePrefix(position(untrack(line)).before) === null,
+						);
 						void complete();
 					}}
 					// File completion takes its keys first, then Vim, then spelling assistance.

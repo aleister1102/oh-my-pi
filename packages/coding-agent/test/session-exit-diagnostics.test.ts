@@ -336,13 +336,14 @@ describe("session exit diagnostics", () => {
 		const cleared = sm.getBranch();
 		const { api, provider, model } = pendingAssistant;
 		expect(hasRestorableTurn(cleared)).toBe(false);
-		expect(createInterruptedTurnAbortMessage(cleared, { api, provider, model })).toBeUndefined();
+		expect(createInterruptedTurnAbortMessage(sm, { api, provider, model })).toBeUndefined();
 
 		sm.branch(resetId);
 		sm.appendCustomMessageEntry("extension-trigger", "resume after clear", false);
 		sm.appendMessage(evalSnapshot());
 		appendExit(sm, "signal");
 		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
+		expect(createInterruptedTurnAbortMessage(sm, { api, provider, model })).toMatchObject({ stopReason: "aborted" });
 	});
 
 	it("reconstructs an abnormal process-exit tail as one terminal aborted assistant message", () => {
@@ -350,7 +351,8 @@ describe("session exit diagnostics", () => {
 		sm.appendMessage(toolResult("toolu_repro", "bash", "partial result stays in history"));
 		appendExit(sm);
 
-		const recovered = createInterruptedTurnAbortMessage(sm.getBranch());
+		const recovered = createInterruptedTurnAbortMessage(sm);
+		expect(recovered).toEqual(createInterruptedTurnAbortMessage(sm.iterateBranch()));
 		expect(recovered).toMatchObject({
 			role: "assistant",
 			content: [],
@@ -362,7 +364,7 @@ describe("session exit diagnostics", () => {
 		expect(recovered?.errorMessage).toContain("process exited");
 
 		sm.appendMessage(recovered!);
-		expect(createInterruptedTurnAbortMessage(sm.getBranch())).toBeUndefined();
+		expect(createInterruptedTurnAbortMessage(sm)).toBeUndefined();
 		expect(
 			sm
 				.buildSessionContext()
@@ -399,7 +401,7 @@ describe("session exit diagnostics", () => {
 		["a normal exit reporting pending tool calls", turn(), "normal", { pendingToolCalls: [PENDING] }],
 	])("reconstructs an interrupted tool-call tail after %s", (_label, sm, kind, extra) => {
 		appendExit(sm, kind, extra);
-		expect(createInterruptedTurnAbortMessage(sm.getBranch())).toMatchObject({
+		expect(createInterruptedTurnAbortMessage(sm)).toMatchObject({
 			role: "assistant",
 			stopReason: "aborted",
 		});
@@ -409,7 +411,7 @@ describe("session exit diagnostics", () => {
 		const sm = turn(null);
 		appendExit(sm);
 		const { api, provider, model } = pendingAssistant;
-		expect(createInterruptedTurnAbortMessage(sm.getBranch(), { api, provider, model })).toMatchObject({
+		expect(createInterruptedTurnAbortMessage(sm, { api, provider, model })).toMatchObject({
 			role: "assistant",
 			api,
 			provider,
@@ -487,7 +489,7 @@ describe("session exit diagnostics", () => {
 		supersededExit.appendMessage({ role: "user", content: "new turn", timestamp: Date.now() });
 
 		for (const sm of [normalExit, malformedPending, completedTurn, closedBySyntheticResults, supersededExit]) {
-			expect(createInterruptedTurnAbortMessage(sm.getBranch())).toBeUndefined();
+			expect(createInterruptedTurnAbortMessage(sm)).toBeUndefined();
 		}
 	});
 });

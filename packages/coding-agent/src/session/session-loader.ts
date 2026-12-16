@@ -285,7 +285,12 @@ export async function visitEntriesFromFileStream(
 				sawFirstEntry = true;
 				applyTitleSlot(entry, titleSlot);
 			}
-			options.onEntryPosition?.(entry, offset + start, Math.min(end - start, sourceBytes - offset - start), singleLine);
+			options.onEntryPosition?.(
+				entry,
+				offset + start,
+				Math.min(end - start, sourceBytes - offset - start),
+				singleLine,
+			);
 			stopped = visit(entry) === false;
 			recordsSeen++;
 			entriesSinceYield++;
@@ -728,7 +733,13 @@ export async function visitSessionFileForResume(
 		if (sourceSize > 0 && header && !invalidHeader) {
 			const lastByte = Buffer.allocUnsafe(1);
 			if (fs.readSync(sourceFd, lastByte, 0, 1, sourceSize - 1) === 1 && lastByte[0] !== 0x0a) migrated = true;
-			if (copyable && !migrated && malformedRecords === 0 && entryEnd === sourceSize && snapshot.size === BigInt(sourceSize)) {
+			if (
+				copyable &&
+				!migrated &&
+				malformedRecords === 0 &&
+				entryEnd === sourceSize &&
+				snapshot.size === BigInt(sourceSize)
+			) {
 				try {
 					if (sameSessionFileSnapshot(snapshot, fs.fstatSync(sourceFd, { bigint: true }))) copySnapshot = snapshot;
 				} catch {

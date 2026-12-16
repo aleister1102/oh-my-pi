@@ -346,7 +346,7 @@ import {
 	type PlanProposalHandler,
 	proposeDispatchDetails,
 } from "../tools/resolve";
-import { toolCommandDispatches } from "../tools/tool-commands";
+import { TOOL_COMMAND_TRANSPORT_TOOLS, toolCommandDispatches } from "../tools/tool-commands";
 import { PROPOSE_COMMAND_NAME, REJECT_COMMAND_NAME } from "../tools/details/resolve";
 import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
@@ -682,7 +682,6 @@ import {
 	persistedHeadOf,
 	SessionTools,
 	type SessionToolsHost,
-	SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE,
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
@@ -1637,9 +1636,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#replyPendingFor: string | undefined;
 	/** Whether a request of this session has settled; until then a startup change (tools, MCP servers) may fold. */
 	#replySettled = false;
-	/** {@link #persistedHeadFor}'s last answer, valid while the branch view is the same object of the same length (held weakly: it holds the transcript). */
+	/** Last persisted head lookup, extended across appends without reading unrelated history. */
 	#persistedHeadMemo:
-		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
+		| { revision: number; bodyRevision: number; leaf: string | null; key: string; head: PersistedHead | undefined }
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
@@ -1888,7 +1887,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
-	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
+	/** {@link #branchPromptCacheObservation}'s cache-relevant records folded so far. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
@@ -2743,14 +2742,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.sessionManager = config.sessionManager;
 		// Only a recorded approval may turn a draft file into an execution reference.
-		for (const entry of this.sessionManager.getBranch().reverse()) {
-			if (entry.type !== "mode_change") continue;
-			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
-			if (typeof entry.data?.approvedPlanFilePath === "string") {
-				this.#planReferencePath = entry.data.approvedPlanFilePath;
-				this.#planReferenceApproved = true;
-				break;
-			}
+		const planReference = this.sessionManager.findLastBranchEntry(
+			entry => entry.type === "mode_change",
+			entry =>
+				entry.type === "mode_change" &&
+				(entry.mode === "plan" ||
+					entry.mode === "plan_paused" ||
+					typeof entry.data?.approvedPlanFilePath === "string"),
+		);
+		if (
+			planReference?.type === "mode_change" &&
+			planReference.mode !== "plan" &&
+			planReference.mode !== "plan_paused" &&
+			typeof planReference.data?.approvedPlanFilePath === "string"
+		) {
+			this.#planReferencePath = planReference.data.approvedPlanFilePath;
+			this.#planReferenceApproved = true;
 		}
 		this.settings = config.settings;
 		this.#restoreSamplingOverrides();
@@ -7966,21 +7973,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#persistedHeadFor(model: Model | undefined): PersistedHead | undefined {
 		if (!model) return undefined;
 		const key = wireModelKey(model);
-		const branch = this.sessionManager.getBranchView();
+		const manager = this.sessionManager;
+		const revision = manager.getBranchRevision();
+		const bodyRevision = manager.bodyRevision;
+		const leaf = manager.getLeafId();
 		const memo = this.#persistedHeadMemo;
-		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
+		const prior =
+			memo?.revision === revision && memo.bodyRevision === bodyRevision && memo.key === key ? memo : undefined;
+		if (prior?.leaf === leaf) return prior.head;
 		let head: PersistedHead | undefined;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index]!;
-			if (entry.type === "reset_boundary") break;
-			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
-			const found = persistedHeadOf(entry.data);
-			if (found?.modelKey === key) {
+		const boundary = manager.findLastBranchEntry(
+			entry => entry.type === "reset_boundary" || entry.customType === COMMITTED_HEAD_CUSTOM_TYPE,
+			entry => {
+				if (entry.type === "reset_boundary") return true;
+				if (entry.type !== "custom") return false;
+				const found = persistedHeadOf(entry.data);
+				if (found?.modelKey !== key) return false;
 				head = found;
-				break;
-			}
-		}
-		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
+				return true;
+			},
+			prior?.leaf ?? undefined,
+		);
+		if (!boundary) head = prior?.head;
+		this.#persistedHeadMemo = { revision, bodyRevision, leaf, key, head };
 		return head;
 	}
 
@@ -10256,13 +10271,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		let historyHasEval = false;
-		for (const entry of this.sessionManager.iterateBranch("message")) {
-			if (entry.type === "message" && isEvalActivity(entry.message)) {
-				historyHasEval = true;
-				break;
-			}
-		}
+		const historyHasEval =
+			this.sessionManager.findLastBranchEntry(
+				entry =>
+					entry.messageRole === "assistant" ||
+					entry.messageRole === "pythonExecution" ||
+					entry.toolName === "eval",
+				entry => entry.type === "message" && isEvalActivity(entry.message),
+			) !== undefined;
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {
@@ -10616,15 +10632,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let completed: CompletedRewindState | undefined;
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
-		for (const entry of this.sessionManager.iterateBranch()) {
+		for (const metadata of this.sessionManager.iterateBranchMetadata()) {
 			// /clear cancels checkpoints as well as clearing messages, including on resume.
-			if (entry.type === "reset_boundary") {
+			if (metadata.type === "reset_boundary") {
 				completed = undefined;
 				pending = undefined;
 				messageCount = 0;
 				continue;
 			}
-			if (entry.type === "message") messageCount++;
+			if (metadata.type === "message") messageCount++;
+			if (
+				metadata.type !== "custom_message" &&
+				metadata.toolName !== "checkpoint" &&
+				!Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, metadata.toolName ?? "")
+			) {
+				continue;
+			}
+			const entry = this.sessionManager.getEntry(metadata.id);
+			if (!entry) continue;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
 				pending = {
@@ -10924,7 +10949,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#syncBranchRegistries(): void {
 		this.#modelMentions.syncFromBranch();
-		this.#atomRefs.syncFromBranch(this.sessionManager.iterateBranch("message"));
+		this.#atomRefs.syncFromBranch(
+			this.sessionManager.iterateBranchMatching(
+				entry => entry.messageRole === "user" || entry.messageRole === "custom",
+			),
+		);
 	}
 
 	async #ensureKeptVideoFiles(images: readonly ImageContent[] | undefined): Promise<ImageContent[] | undefined> {

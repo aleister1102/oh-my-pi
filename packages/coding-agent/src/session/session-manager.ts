@@ -3647,7 +3647,8 @@ export class SessionManager {
 			this.#artifactManager = null;
 			this.#artifactManagerLocalRoot = null;
 
-			if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+			// The positioned scanner sanitizes each assistant and marks any rewrite while scanning.
+			if (!loaded.index && this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
 			this.#stowColdEntries();
 		} catch (error) {
 			loaded.index?.clear();

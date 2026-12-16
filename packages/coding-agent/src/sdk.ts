@@ -2561,14 +2561,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// evidence that the old process can no longer finish that turn. Preserve the
 	// partial transcript and append one terminal aborted assistant record before
 	// rebuilding runtime context. The helper is idempotent once that record exists.
-	const interruptedTurnAbort = createInterruptedTurnAbortMessage(sessionManager.iterateBranch());
+	const interruptedTurnAbort = createInterruptedTurnAbortMessage(sessionManager);
 	if (interruptedTurnAbort) {
 		for (const result of createInterruptedToolResults(sessionManager.iterateBranch()))
 			sessionManager.appendMessage(result);
 		sessionManager.appendMessage(interruptedTurnAbort);
 	}
 	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
-	await secrets.load(sessionManager.iterateBranch(), options.inheritedNamedSecrets);
+	await secrets.load(
+		sessionManager.iterateBranchMatching(entry => entry.messageRole === "user" || entry.type === "custom_message"),
+		options.inheritedNamedSecrets,
+	);
 	const hasExistingSession = sessionManager.getLeafId() !== null;
 	// The host session's model preset decides its role models before any of them resolve.
 	const recordedModelPreset = sessionManager.getModelPreset();
@@ -3164,7 +3167,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			workPoolWorker:
-				options.workPoolWorker ?? extractSessionInit(sessionManager.getEntries())?.workPoolYieldItems !== undefined,
+				options.workPoolWorker ??
+				extractSessionInit(sessionManager.iterateEntries("session_init"))?.workPoolYieldItems !== undefined,
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
@@ -4291,7 +4295,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// has selected its final model, use that model to terminate the
 		// interrupted turn before the live agent consumes the restored context.
 		if (model) {
-			const selectedModelAbort = createInterruptedTurnAbortMessage(sessionManager.iterateBranch(), {
+			const selectedModelAbort = createInterruptedTurnAbortMessage(sessionManager, {
 				api: model.api,
 				provider: model.provider,
 				model: model.id,
