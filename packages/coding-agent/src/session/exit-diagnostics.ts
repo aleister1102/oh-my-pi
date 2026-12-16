@@ -338,10 +338,36 @@ export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
  * ({@link findUnfinishedTurn}; with `assumeExit`, also when no exit was recorded).
  */
 export function createInterruptedTurnAbortMessage(
-	entries: Iterable<SessionEntry>,
+	source: Iterable<SessionEntry> | SessionManager,
 	fallbackModel?: AssistantModelMetadata,
 	options?: InterruptedTurnOptions,
 ): AssistantMessage | undefined {
+	let entries: Iterable<SessionEntry>;
+	if (Symbol.iterator in source) {
+		entries = source;
+	} else {
+		if (!options?.assumeExit) {
+			const marker = source.findLastBranchEntry(
+				entry => entry.type === "reset_boundary" || entry.customType === SESSION_EXIT_CUSTOM_TYPE,
+				entry => entry.type === "reset_boundary" || readSessionExit(entry) !== undefined,
+			);
+			const exit = marker && readSessionExit(marker);
+			if (!exit || (exit.kind === "normal" && !exit.pendingToolCalls?.length)) return undefined;
+		}
+		// An older exit cannot close a newer assistant turn. No payload before
+		// that assistant or the latest reset contributes to the unfinished tail.
+		const start = source.findLastBranchEntry(
+			entry => entry.type === "reset_boundary" || entry.messageRole === "assistant",
+		);
+		entries = source.iterateBranchMatching(
+			entry =>
+				entry.type === "message" ||
+				entry.type === "custom_message" ||
+				entry.type === "reset_boundary" ||
+				entry.customType === SESSION_EXIT_CUSTOM_TYPE,
+			start?.parentId ?? undefined,
+		);
+	}
 	const turn = findUnfinishedTurn(scanBranchTail(entries), options);
 	if (!turn) return undefined;
 	const model = turn.previousAssistant ?? fallbackModel;
